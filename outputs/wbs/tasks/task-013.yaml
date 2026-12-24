@@ -1,0 +1,16 @@
+id: task-013
+title: "API scheda persona e storico prestiti"
+description: |
+  - `GET /api/persone/{id}` (§2.6): anagrafica, idoneità con tutti i motivi, prestiti attivi
+    (scaduto, giorni_ritardo), prenotazioni aperte (stato, posizione se IN_ATTESA,
+    ultimo_giorno se RISERVATA).
+  - `GET /api/persone/{id}/prestiti`: solo prestiti restituiti, dal più recente, paginati.
+repos:
+  - gestionale-FE-BE
+depends_on: [task-005, task-008]
+priority: 6
+dod:
+  - "Test: scenario di §2.6 con motivi PRESTITO_SCADUTO e BLOCCATA"
+  - "Test: posizione e ultimo_giorno valorizzati secondo lo stato della prenotazione"
+  - "Test: lo storico esclude i prestiti attivi, è ordinato e paginato"
+  - "Test: una persona inesistente dà 404 `PERSONA_NON_TROVATA` su entrambi gli endpoint"

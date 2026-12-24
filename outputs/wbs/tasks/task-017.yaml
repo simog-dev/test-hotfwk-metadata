@@ -1,0 +1,21 @@
+id: task-017
+title: "API report di utilizzo"
+description: |
+  `GET /api/report/utilizzo?dal&al` (§2.9; BR-40..BR-45).
+  - 422 `INTERVALLO_NON_VALIDO` se dal > al o al futura.
+  - Prestiti iniziati nell'intervallo; giorni in prestito per copia come unione degli
+    intervalli; giorni in servizio come unione di periodi di servizio e intervalli di
+    prestito, estremi inclusi, intersecati con [dal, al].
+  - Somma per attrezzatura, tasso a una cifra decimale con mezzo per eccesso (ROUND_HALF_UP,
+    non `round()`), esclusione se servizio = 0, ordine per tasso non arrotondato decrescente
+    poi codice.
+  - Unione degli intervalli in memoria, senza una riga per giorno nel database e senza N+1.
+repos:
+  - gestionale-FE-BE
+depends_on: [task-004]
+priority: 5
+dod:
+  - "Test: esempio di §5.6 (8 giorni in prestito, 24 in servizio, 33.3)"
+  - "Test: estremi inclusi, prestito aperto, periodo aperto, copia ritirata e riattivata lo stesso giorno"
+  - "Test: arrotondamento a mezzo per eccesso, ordinamento ed esclusione con servizio = 0"
+  - "Test: dal > al e al futura danno 422 `INTERVALLO_NON_VALIDO`"

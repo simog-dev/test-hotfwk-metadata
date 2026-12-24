@@ -1,0 +1,18 @@
+id: task-024
+title: "Container unico con Docker Compose"
+description: |
+  - Dockerfile (Python 3.12, utente non root) e `docker-compose.yml`: un solo servizio, un
+    solo worker uvicorn, volume esterno per `/data`.
+  - Variabili di §1.5 con supporto ai secret tramite `_FILE`; nessuna credenziale
+    nell'immagine o nel repository. File statici inclusi nell'immagine.
+  - README con avvio, configurazione, nota sul riavvio (chiude le sessioni), backup del volume
+    e HTTPS (COOKIE_SECURE dietro reverse proxy).
+repos:
+  - gestionale-FE-BE
+depends_on: [task-004]
+priority: 5
+dod:
+  - "Test (marcato `docker`): build e avvio con compose; `GET /api/auth/session` senza cookie risponde 401"
+  - "Test (marcato `docker`): il file del database sta sul volume e sopravvive alla ricreazione del container"
+  - "Test (marcato `docker`): senza credenziali il container termina con un messaggio esplicito"
+  - "Test statico: il comando di avvio usa un solo worker"

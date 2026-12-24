@@ -1,0 +1,26 @@
+id: task-005
+title: "Regole di dominio derivate: stato copia, idoneità, blocco e coda"
+description: |
+  Funzioni di dominio di sola lettura (§3.3, BR-05, BR-12, BR-13, BR-15), usate da tutti i
+  servizi.
+  - Stato copia, in quest'ordine: IN_PRESTITO, FUORI_SERVIZIO, RISERVATA, DISPONIBILE; esposto
+    anche come espressione SQL per filtrare e paginare.
+  - Prestito scaduto, giorni di ritardo, `blocco_fino_al`.
+  - Idoneità con l'elenco completo dei motivi: DISATTIVATA, LIMITE_RAGGIUNTO (3 prestiti
+    attivi, scaduti inclusi), PRESTITO_SCADUTO, BLOCCATA (con `fino_al`).
+  - Posizione in coda per `(creata_il, id)` tra le prenotazioni IN_ATTESA.
+  - Conteggi per attrezzatura (in_servizio, disponibili, in_prestito, riservate, in_attesa)
+    con query aggregate su più attrezzature insieme, senza N+1.
+  La data odierna è sempre un parametro proveniente dal Clock. Nessuno stato derivato è
+  memorizzato.
+repos:
+  - gestionale-FE-BE
+depends_on: [task-002]
+priority: 3
+dod:
+  - "Test tabellare sui quattro stati copia e sulle precedenze (es. copia in prestito senza periodo aperto = IN_PRESTITO)"
+  - "Test: scadenza 10/03 e resa 13/03 bloccano fino al 16/03 incluso, idonea dal 17/03; la resa in scadenza non blocca"
+  - "Test: con più ritardi il blocco è il massimo, non la somma"
+  - "Test: una persona che viola più condizioni riceve tutti i motivi"
+  - "Test: la posizione in coda rispetta `(creata_il, id)` anche a parità di istante"
+  - "Test: il numero di query dei conteggi non cresce con il numero di attrezzature"

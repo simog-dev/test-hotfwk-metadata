@@ -1,0 +1,14 @@
+id: task-020
+title: "UI persone: anagrafica e scheda persona"
+description: |
+  - `/persone`: ricerca, filtro attive, creazione.
+  - `/persone/{id}`: modifica, disattiva, riattiva, elimina, idoneità con motivi e date,
+    prestiti attivi, prenotazioni aperte con annullamento, storico paginato.
+repos:
+  - gestionale-FE-BE
+depends_on: [task-008, task-013, task-014, task-015, task-018]
+priority: 7
+dod:
+  - "Test browser: creazione, ricerca e modifica di una persona"
+  - "Test browser: la scheda mostra motivi di non idoneità, prestiti scaduti e storico"
+  - "Test browser: disattivazione, riattivazione ed eliminazione con i relativi errori"

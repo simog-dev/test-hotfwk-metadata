@@ -1,0 +1,23 @@
+id: task-009
+title: "API copie: aggiunta, ricerca, fuori servizio, riattivazione, eliminazione"
+description: |
+  Router e servizio di §2.4.
+  - `POST /api/attrezzature/{id}/copie`: codice_inventario 1-50 univoco casefold in tutto il
+    catalogo (tipo riutilizzabile dall'importazione); apre un periodo di servizio da oggi; se
+    c'è coda la copia è subito riservata.
+  - `GET /api/copie` con filtri `q`, `attrezzatura_id`, `stato`, con paginazione corretta
+    anche sullo stato derivato.
+  - `fuori-servizio`: 409 `COPIA_IN_PRESTITO` / `COPIA_GIA_FUORI_SERVIZIO`; chiude il periodo
+    con motivo RITIRATA; se riservata applica BR-22 e restituisce `effetto_prenotazione`. Le
+    prenotazioni in attesa restano aperte anche senza copie in servizio (BR-08).
+  - `riattiva`: nuovo periodo ed eventuale riserva; 409 `COPIA_GIA_IN_SERVIZIO`.
+  - DELETE: 409 `COPIA_NON_ELIMINABILE` se ha prestiti o riserve, anche passati.
+repos:
+  - gestionale-FE-BE
+depends_on: [task-004, task-006]
+priority: 5
+dod:
+  - "Test API per ogni endpoint, con successi ed errori di §2.4"
+  - "Test: copia aggiunta o riattivata con coda non vuota risulta RISERVATA con ultimo_giorno = oggi + 2"
+  - "Test: il ritiro di una copia riservata produce gli esiti RIASSEGNATA e TORNATA_IN_ATTESA"
+  - "Test: il filtro `stato=DISPONIBILE` restituisce `total` e pagine corretti"

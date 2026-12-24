@@ -1,0 +1,20 @@
+id: task-008
+title: "API persone: anagrafica, ricerca, riattivazione ed eliminazione"
+description: |
+  Servizio Persone e router di §2.6, esclusi scheda, storico e disattivazione (task separati).
+  - Validazioni: nome e cognome 1-100, email <= 254 in formato valido, univoca casefold.
+  - `GET /api/persone` con `q` (nome, cognome, "nome cognome", email) e filtro `attiva`,
+    ordine cognome e nome.
+  - POST (201 con `Location`), PUT, DELETE (409 `PERSONA_NON_ELIMINABILE` se ha prestiti o
+    prenotazioni, anche passati).
+  - `POST /api/persone/{id}/riattiva` (409 `PERSONA_GIA_ATTIVA`; non ripristina le
+    prenotazioni annullate, un eventuale blocco resta valido).
+repos:
+  - gestionale-FE-BE
+depends_on: [task-004]
+priority: 5
+dod:
+  - "Test API per ogni endpoint, con successi ed errori di §2.6"
+  - "Test: email duplicata con diverse maiuscole dà 409 `EMAIL_DUPLICATA`"
+  - "Test: la ricerca `anna verdi` trova la persona indipendentemente dalle maiuscole"
+  - "Test: una persona con solo storico chiuso non è eliminabile"

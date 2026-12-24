@@ -1,0 +1,13 @@
+id: task-022
+title: "UI importazione CSV"
+description: |
+  Pagina `/importa`: selezione e invio del file (con header CSRF), riepilogo dei conteggi
+  oppure elenco degli errori con riga, campo e motivo; messaggi per 413 e 415.
+repos:
+  - gestionale-FE-BE
+depends_on: [task-016, task-018]
+priority: 7
+dod:
+  - "Test browser: un'importazione valida mostra i conteggi"
+  - "Test browser: un file con errori mostra tutte le righe errate"
+  - "Test browser: un file troppo grande mostra il messaggio di errore"

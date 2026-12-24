@@ -1,0 +1,23 @@
+id: task-011
+title: "API rinnovo e restituzione dei prestiti"
+description: |
+  §2.7, §4.3; BR-11..BR-14, BR-18.
+  - `POST /api/prestiti/{id}/rinnovo`: ammesso se attivo, non rinnovato, oggi <= scadenza e
+    nessuna prenotazione aperta sull'attrezzatura; scadenza + 7. Errori GIA_RINNOVATO,
+    PRESTITO_SCADUTO, PRENOTAZIONI_APERTE, PRESTITO_NON_ATTIVO, PRESTITO_NON_TROVATO.
+    L'idoneità non conta. Il controllo di rinnovabilità è una funzione riusabile che
+    restituisce il motivo.
+  - `POST /api/prestiti/{id}/restituzione`: esito REGOLARE (default), SMARRITA, DANNEGGIATA;
+    data odierna; risposta con giorni_ritardo, bloccata_fino_al effettiva (null se non
+    bloccata), stato copia e riserva. SMARRITA/DANNEGGIATA chiudono il periodo di servizio con
+    il motivo corrispondente; altrimenti la copia passa al primo in coda.
+repos:
+  - gestionale-FE-BE
+depends_on: [task-004, task-006]
+priority: 5
+dod:
+  - "Test: rinnovo nel giorno di scadenza ammesso (10/03 diventa 17/03), il giorno dopo rifiutato"
+  - "Test: ogni codice di errore di rinnovo e restituzione"
+  - "Test: la restituzione in ritardo blocca; un blocco precedente più lungo resta quello riportato"
+  - "Test: restituzione regolare con coda riserva la copia; smarrita o danneggiata la mette fuori servizio senza riservarla"
+  - "Test concorrente: due rinnovi dello stesso prestito danno un successo e un 409"

@@ -1,0 +1,28 @@
+id: task-003
+title: "Convenzioni API, gestione errori e unità di lavoro transazionale"
+description: |
+  Infrastruttura comune a tutti i router (§1.3, §2.1).
+  - Formato di errore `{"error": {code, message, details?}}` con messaggi in italiano; eccezioni
+    di dominio mappate su HTTP; 422 `VALIDAZIONE` con `details: [{campo, motivo}]` per body,
+    query e path; 500 `ERRORE_INTERNO` senza dettagli tecnici; 503 `DATABASE_OCCUPATO` se il
+    lock non è ottenuto entro 5 s.
+  - Schema Pydantic base: strip delle stringhe prima della validazione (escludibile per singolo
+    campo), campi non previsti rifiutati.
+  - Paginazione: `page` >= 1 (default 1), `page_size` 1-200 (default 50), risposta
+    `{items, page, page_size, total}`.
+  - Helper di ricerca per sottostringa casefold con `%` e `_` trattati come letterali (BR-07).
+  - Unità di lavoro per ogni richiesta sui dati di dominio, GET comprese: `BEGIN IMMEDIATE`,
+    esecuzione di un hook di allineamento (inizialmente vuoto), poi l'operazione dentro un
+    savepoint. Se l'operazione è rifiutata si annulla solo il savepoint: l'allineamento viene
+    comunque confermato. Errore inatteso: rollback dell'intera transazione.
+repos:
+  - gestionale-FE-BE
+depends_on: [task-002]
+priority: 3
+dod:
+  - "Test su router di prova: campo mancante, tipo errato e campo extra producono 422 `VALIDAZIONE` nel formato specificato"
+  - "Test: `page=0` e `page_size=201` producono 422; i default sono 1 e 50"
+  - "Test: la ricerca di `%` o `_` trova solo le righe che contengono quel carattere"
+  - "Test: con un hook che scrive un record, un'operazione rifiutata con 409 lascia il record dell'hook e annulla le proprie scritture"
+  - "Test: un'eccezione inattesa produce 500 `ERRORE_INTERNO` senza stack trace e non lascia scritture"
+  - "Test: con il database bloccato da un'altra connessione la richiesta produce 503 `DATABASE_OCCUPATO`"

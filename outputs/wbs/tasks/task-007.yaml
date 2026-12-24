@@ -1,0 +1,21 @@
+id: task-007
+title: "API attrezzature: elenco, dettaglio, creazione, modifica, eliminazione"
+description: |
+  Servizio Catalogo e router di §2.3.
+  - Validazioni: codice 1-50 univoco casefold, nome 1-200, descrizione <= 2000 (vuota = null);
+    definire questi tipi in modo riutilizzabile dall'importazione.
+  - `GET /api/attrezzature`: ricerca `q` (<= 200) su codice o nome, ordine nome e codice,
+    conteggi delle copie e `in_attesa`.
+  - `GET /api/attrezzature/{id}`: conteggi, copie (stato, persona, scadenza, prestito_id,
+    eliminabile) e coda con posizione.
+  - POST (201 con `Location`), PUT (sostituzione completa), DELETE con 409
+    `ATTREZZATURA_NON_ELIMINABILE` e `details` HA_COPIE, HA_PRESTITI, HA_PRENOTAZIONI (BR-09).
+repos:
+  - gestionale-FE-BE
+depends_on: [task-004, task-005]
+priority: 5
+dod:
+  - "Test API per ogni endpoint: esito positivo con il corpo di §2.3 e ogni errore elencato"
+  - "Test: codice duplicato con diverse maiuscole dà 409 `CODICE_DUPLICATO` in creazione e modifica"
+  - "Test: nel dettaglio `persona` e `scadenza` sono valorizzati solo per copie in prestito o riservate"
+  - "Test: il numero di query dell'elenco non cresce con il numero di righe"

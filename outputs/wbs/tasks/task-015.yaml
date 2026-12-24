@@ -1,0 +1,16 @@
+id: task-015
+title: "API disattivazione di una persona"
+description: |
+  `POST /api/persone/{id}/disattiva` (§2.6, §4.8; BR-06, BR-21).
+  - 409 `PERSONA_CON_PRESTITI_ATTIVI` o `PERSONA_GIA_DISATTIVATA`.
+  - Altrimenti: persona non attiva, annullamento di tutte le prenotazioni aperte tramite il
+    motore delle riserve (le copie liberate vanno ai successivi), storico conservato;
+    risposta con `prenotazioni_annullate`.
+repos:
+  - gestionale-FE-BE
+depends_on: [task-006, task-008]
+priority: 6
+dod:
+  - "Test: errori con prestiti attivi o persona già disattivata, senza modifiche ai dati"
+  - "Test: prenotazioni IN_ATTESA e RISERVATA annullate e copie riassegnate al successivo"
+  - "Test: dopo la disattivazione vale l'invariante 5 di §3.4"

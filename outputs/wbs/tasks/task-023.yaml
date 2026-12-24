@@ -1,0 +1,13 @@
+id: task-023
+title: "UI riserve in corso e report di utilizzo"
+description: |
+  - `/riserve`: persone da avvisare (nome, email, attrezzatura, copia, ultimo giorno).
+  - `/report`: selezione dal/al e tabella di utilizzo, con errori di intervallo.
+repos:
+  - gestionale-FE-BE
+depends_on: [task-014, task-017, task-018]
+priority: 6
+dod:
+  - "Test browser: `/riserve` mostra le riserve ordinate per ultimo giorno"
+  - "Test browser: `/report` mostra le righe attese per un intervallo dato"
+  - "Test browser: un intervallo non valido mostra il messaggio d'errore"

@@ -1,0 +1,23 @@
+id: task-018
+title: "UI di base: login, layout comune e client API"
+description: |
+  Base dell'interfaccia in HTML, CSS e JS senza framework, in italiano, per uso desktop.
+  - Pagina `/login` con le sue risorse (uniche pubbliche), messaggi per 401 e 429.
+  - Layout comune con navigazione verso le pagine di §1.4 e pulsante di logout.
+  - Modulo JS per le API: token CSRF e `oggi` da `/api/auth/session`, ritorno a `/login` su
+    401, visualizzazione di `message` e `details`.
+  - Componenti condivisi: tabella paginata, form, conferma, invio con pulsante disabilitato e
+    ricarica dei dati dopo un 409 (BR-51).
+  - Dati mostrati solo come testo (`textContent`), mai `innerHTML` con dati.
+  - Predisporre i test di interfaccia con pytest-playwright (Chromium) contro l'app avviata su
+    database temporaneo e FakeClock, eseguiti dallo stesso comando `pytest`.
+repos:
+  - gestionale-FE-BE
+depends_on: [task-004]
+priority: 5
+dod:
+  - "Test browser: login corretto porta a `/`, credenziali errate mostrano il messaggio, logout torna a `/login`"
+  - "Test browser: con sessione scaduta un'azione riporta a `/login`"
+  - "Test browser: su una pagina di prova, un valore contenente HTML o script è mostrato come testo"
+  - "Test browser: su una pagina di prova, durante l'invio il pulsante è disabilitato e dopo un 409 i dati sono ricaricati"
+  - "Test statico: nessun uso di `innerHTML`, `outerHTML` o `insertAdjacentHTML` nei sorgenti JS"

@@ -1,0 +1,17 @@
+id: task-019
+title: "UI disponibilità e catalogo: attrezzature, copie, coda, prenotazione"
+description: |
+  - `/`: disponibilità per attrezzatura (RF-013).
+  - `/attrezzature`: ricerca e creazione.
+  - `/attrezzature/{id}`: modifica, eliminazione, copie con azioni aggiungi, fuori servizio,
+    riattiva, elimina; coda; nuova prenotazione con ricerca della persona; annullamento.
+  Mostrare l'effetto sulla prenotazione dopo il ritiro di una copia riservata.
+repos:
+  - gestionale-FE-BE
+depends_on: [task-007, task-008, task-009, task-014, task-018]
+priority: 6
+dod:
+  - "Test browser: creazione, modifica ed eliminazione di un'attrezzatura, con visualizzazione degli errori 409"
+  - "Test browser: aggiunta, ritiro, riattivazione ed eliminazione di una copia con stato aggiornato"
+  - "Test browser: prenotazione di una persona, comparsa in coda e annullamento"
+  - "Test browser: `/` mostra conteggi coerenti con i dati di prova"

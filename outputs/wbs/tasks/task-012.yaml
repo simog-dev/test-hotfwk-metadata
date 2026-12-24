@@ -1,0 +1,18 @@
+id: task-012
+title: "API elenco prestiti attivi e prestiti scaduti"
+description: |
+  - `GET /api/prestiti`: prestiti attivi, `q` su persona, attrezzatura o codice inventario,
+    ordine scadenza crescente; campi `scaduto`, `rinnovabile`, `motivo_non_rinnovabile`
+    calcolati con la stessa regola del rinnovo.
+  - `GET /api/prestiti/scaduti` (RF-014): ordine giorni_ritardo decrescente, poi cognome e
+    nome; include l'email.
+  Entrambi paginati e senza query N+1.
+repos:
+  - gestionale-FE-BE
+depends_on: [task-011]
+priority: 6
+dod:
+  - "Test: corpo e ordinamento come in §2.7 per entrambi gli endpoint"
+  - "Test: `motivo_non_rinnovabile` coincide con l'errore restituito dal rinnovo per ogni caso"
+  - "Test: un prestito in scadenza oggi non compare tra gli scaduti"
+  - "Test: il numero di query non cresce con il numero di prestiti"

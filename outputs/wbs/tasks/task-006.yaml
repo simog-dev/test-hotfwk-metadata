@@ -1,0 +1,28 @@
+id: task-006
+title: "Motore delle riserve: assegnazione, rilascio e allineamento"
+description: |
+  Servizio unico che gestisce il ciclo di vita delle riserve; gli altri servizi non manipolano
+  direttamente la tabella RISERVA.
+  - `assegna_copia_libera(copia, G)` (BR-18): se la copia è libera e in servizio la riserva
+    alla prima prenotazione IN_ATTESA (anche se la persona non è idonea), con
+    `ultimo_giorno = G + 2`.
+  - `chiudi_prenotazione(prenotazione, ANNULLATA | EVASA)`: chiude l'eventuale riserva attiva
+    (ANNULLATA, EVASA, o SOSTITUITA se viene prestata una copia diversa) e riassegna con
+    G = oggi la copia liberata (BR-21, BR-23).
+  - `ritira_copia_riservata(copia)` (BR-22), da chiamare dopo aver chiuso il periodo di
+    servizio: riserva SOSTITUITA; la prenotazione passa a un'altra copia disponibile
+    conservando G e ultimo_giorno, altrimenti torna IN_ATTESA mantenendo creata_il.
+    Restituisce l'esito RIASSEGNATA o TORNATA_IN_ATTESA con la nuova copia.
+  - `allinea(oggi)` secondo §4.5 con date teoriche, idempotente (BR-19, BR-20), collegato
+    all'hook dell'unità di lavoro.
+repos:
+  - gestionale-FE-BE
+depends_on: [task-003, task-005]
+priority: 4
+dod:
+  - "Test: esempio di §4.5 (riserva il 10, coda P2 e P3, sistema fermo fino al 20): date 13-15 e 16-18, copia disponibile il 20"
+  - "Test: con G = 10/03 la riserva è valida il 12/03 e SCADUTA il 13/03, con data_chiusura 13/03"
+  - "Test: eseguire `allinea` due volte non cambia nulla la seconda volta"
+  - "Test: BR-22 nei due rami, con conservazione di date e posizione in coda"
+  - "Test: dopo ogni operazione valgono gli invarianti 1, 2, 3 e 6 di §3.4"
+  - "Test: una richiesta rifiutata dopo una riserva scaduta lascia comunque salvato l'allineamento"

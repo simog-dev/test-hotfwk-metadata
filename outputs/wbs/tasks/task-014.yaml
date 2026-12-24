@@ -1,0 +1,20 @@
+id: task-014
+title: "API prenotazioni, annullamento e riserve in corso"
+description: |
+  §2.8; BR-08, BR-16, BR-17, BR-21.
+  - `POST /api/prenotazioni`: errori PERSONA_DISATTIVATA, NESSUNA_COPIA_IN_SERVIZIO,
+    COPIE_DISPONIBILI, PRENOTAZIONE_GIA_APERTA, PRESTITO_GIA_ATTIVO e i due 404. Blocco,
+    limite e prestiti scaduti non impediscono la prenotazione.
+  - `POST /api/prenotazioni/{id}/annulla`: solo prenotazioni aperte, risposta con
+    `riserva_successiva`; 409 `PRENOTAZIONE_NON_APERTA` anche se appena scaduta per
+    allineamento.
+  - `GET /api/riserve`: riserve attive ordinate per ultimo_giorno, paginate.
+repos:
+  - gestionale-FE-BE
+depends_on: [task-004, task-006]
+priority: 5
+dod:
+  - "Test API per successi ed errori dei tre endpoint"
+  - "Test: una persona bloccata, al limite o con prestiti scaduti può prenotare"
+  - "Test: annullando una riserva la copia passa al successivo con G = oggi"
+  - "Test: annullare una riserva scaduta il giorno prima dà 409 e il successivo risulta riservatario"

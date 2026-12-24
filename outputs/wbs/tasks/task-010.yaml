@@ -1,0 +1,21 @@
+id: task-010
+title: "API registrazione prestito"
+description: |
+  `POST /api/prestiti` (§2.7, §4.2; BR-05, BR-10, BR-15, BR-23, BR-50).
+  - Input solo persona_id e copia_id; data_inizio = oggi, scadenza = oggi + 14.
+  - 404 `PERSONA_NON_TROVATA` / `COPIA_NON_TROVATA`.
+  - 409 `PERSONA_NON_IDONEA` con tutti i motivi; 409 `COPIA_NON_DISPONIBILE` con IN_PRESTITO,
+    FUORI_SERVIZIO o RISERVATA_AD_ALTRI.
+  - Se la persona ha una prenotazione aperta per l'attrezzatura la chiude come EVASA, la
+    collega al prestito e libera l'eventuale altra copia riservata tramite il motore delle
+    riserve.
+repos:
+  - gestionale-FE-BE
+depends_on: [task-004, task-006]
+priority: 5
+dod:
+  - "Test: prestito valido con risposta di §2.7; inizio 24/12/2026 scade 07/01/2027, inizio 20/02/2028 scade 05/03/2028"
+  - "Test: ciascun motivo di non idoneità e ciascun motivo di copia non disponibile"
+  - "Test: il titolare della riserva ritira la copia riservata o un'altra copia; nel secondo caso la copia liberata va al successivo"
+  - "Test concorrente: due richieste sulla stessa copia, o due che porterebbero a 4 prestiti, danno un 201 e un 409"
+  - "Test: `data_inizio` o `scadenza` in input producono 422"

@@ -1,0 +1,26 @@
+id: task-002
+title: "Modello dati SQLite e inizializzazione dello schema"
+description: |
+  Implementare con SQLAlchemy tutte le entità di §3.2: ATTREZZATURA, COPIA, PERIODO_SERVIZIO,
+  PERSONA, PRESTITO, PRENOTAZIONE, RISERVA, con `id INTEGER PRIMARY KEY AUTOINCREMENT`.
+  - Colonne `*_norm` (casefold Python) con vincolo UNIQUE, valorizzate automaticamente.
+  - FK con le regole RESTRICT/CASCADE indicate, CHECK su date ed enum, CHECK di coerenza
+    (motivo_fine valorizzato se e solo se data_fine; esito se e solo se data_restituzione).
+  - Tutti gli indici univoci parziali e gli indici di §3.2.
+  - Engine: `PRAGMA foreign_keys = ON`, attesa sul lock di 5 s, gestione esplicita delle
+    transazioni con `BEGIN IMMEDIATE` (disattivando il BEGIN implicito di pysqlite), funzione
+    SQL `casefold` registrata su ogni connessione (BR-07).
+  - `creata_il` salvato in UTC.
+  - Creazione idempotente dello schema all'avvio su DATABASE_PATH (nessun tool di migrazione:
+    è la prima versione).
+repos:
+  - gestionale-FE-BE
+depends_on: [task-001]
+priority: 2
+dod:
+  - "Test: lo schema viene creato su un database vuoto e un secondo avvio non altera i dati"
+  - "Test: due codici attrezzatura, codici inventario o email che differiscono solo per maiuscole (inclusi caratteri non ASCII, es. `È`/`è`) violano l'unicità"
+  - "Test: il database rifiuta due prestiti attivi sulla stessa copia, due riserve ATTIVE sulla stessa copia o prenotazione e due prenotazioni aperte per stessa persona e attrezzatura"
+  - "Test: cancellare un'attrezzatura con copie fallisce; cancellare una copia senza prestiti né riserve elimina i suoi periodi di servizio"
+  - "Test: i CHECK rifiutano data_fine < data_inizio, scadenza < data_inizio ed esito senza data_restituzione"
+  - "Test: `PRAGMA foreign_keys` vale 1 su ogni connessione"

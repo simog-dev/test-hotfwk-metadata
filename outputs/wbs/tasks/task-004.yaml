@@ -1,0 +1,34 @@
+id: task-004
+title: "Autenticazione, sessioni, CSRF e protezione di API e pagine"
+description: |
+  Implementare §2.2, §2.10 e BR-01..BR-04.
+  - Hash Argon2id della password in memoria all'avvio. Sessioni e contatore dei fallimenti
+    in memoria.
+  - `POST /api/auth/login` (solo application/json, altrimenti 415; username 1-100, password
+    1-200 senza strip), `POST /api/auth/logout`, `GET /api/auth/session` (con `csrf_token` e
+    `oggi`).
+  - Token di sessione casuale >= 128 bit, nuovo a ogni login; cookie `session` HttpOnly,
+    SameSite=Strict, Path=/, Secure se COOKIE_SECURE. Scadenza per inattività e durata massima,
+    calcolate con il Clock.
+  - BR-02: dopo 5 fallimenti consecutivi entro 5 minuti ogni tentativo (anche corretto) è
+    rifiutato per 5 minuti dal quinto; 429 `TROPPI_TENTATIVI` con `Retry-After`; i tentativi
+    rifiutati non prolungano il blocco; il successo azzera il contatore; contatore unico per
+    l'applicazione.
+  - Protezione predefinita (deny by default): ogni `/api/*` tranne il login richiede la
+    sessione (401 `NON_AUTENTICATO`); POST/PUT/DELETE richiedono `X-CSRF-Token` (403
+    `CSRF_NON_VALIDO`); ogni pagina o risorsa diversa da `/login` e dalle sue risorse statiche
+    risponde 303 verso `/login` senza sessione.
+  - Password e token esclusi dai log.
+  - Fornire ai test un client già autenticato riutilizzabile.
+repos:
+  - gestionale-FE-BE
+depends_on: [task-003]
+priority: 4
+dod:
+  - "Test: login corretto restituisce 200, cookie con gli attributi richiesti e csrf_token; username o password errati danno la stessa risposta 401"
+  - "Test: sessione scaduta dopo 30 minuti di inattività e comunque dopo 8 ore di attività continua (FakeClock)"
+  - "Test: la sequenza di blocco rispetta BR-02, incluso il `Retry-After` e il login riuscito allo scadere"
+  - "Test: dopo il logout il vecchio cookie riceve 401; POST senza token o con token errato riceve 403"
+  - "Test: una rotta `/api` di prova registrata senza configurazione specifica richiede comunque la sessione"
+  - "Test: pagina protetta senza sessione risponde 303 `Location: /login`; con sessione una pagina inesistente risponde 404"
+  - "Test: nei log catturati durante login e richieste non compaiono password, token di sessione o CSRF"

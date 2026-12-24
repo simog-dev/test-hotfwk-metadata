@@ -1,0 +1,29 @@
+id: task-016
+title: "API importazione atomica del catalogo da CSV"
+description: |
+  `POST /api/importazioni/catalogo` (§2.5, §4.7; BR-30..BR-33).
+  - Multipart, campo `file`; 413 oltre 5 MB; 415 se non multipart; 422 `VALIDAZIONE` se manca
+    il file.
+  - UTF-8 con BOM ignorato, parser RFC 4180, intestazione esatta
+    `codice_attrezzatura,nome,descrizione,codice_inventario`, righe finali vuote ignorate,
+    massimo 5.000 righe di dati.
+  - Validazione di tutte le righe con le stesse regole delle API, raccogliendo ogni errore
+    `{riga, campo, motivo}`; `riga` è il numero del record (intestazione = 1).
+  - Codice inventario duplicato nel file o nel database (casefold) è errore. Codice
+    attrezzatura esistente: si aggiungono le copie senza aggiornare i dati. Codice nuovo su
+    più righe: nome e descrizione identici.
+  - La colonna descrizione è obbligatoria, il valore può essere vuoto (ambiguità di BR-32,
+    vedi piano).
+  - Con errori non si scrive nulla. Altrimenti un'unica transazione, poi riserve alle code in
+    ordine di riga; risposta con attrezzature_create, copie_create, riserve_assegnate.
+repos:
+  - gestionale-FE-BE
+depends_on: [task-007, task-009]
+priority: 6
+dod:
+  - "Test: esempio di §2.5 importato; casi con virgolette raddoppiate, BOM e campo multilinea"
+  - "Test: un file con più errori li riporta tutti con il numero di record corretto e non scrive nulla"
+  - "Test: intestazione errata, codifica non UTF-8, 5.001 righe, file oltre 5 MB, richiesta non multipart"
+  - "Test: un file con sola intestazione restituisce contatori a zero"
+  - "Test: le copie importate di un'attrezzatura con coda sono riservate in ordine di riga"
+  - "Test: 5.000 righe valide sono importate entro 30 s"

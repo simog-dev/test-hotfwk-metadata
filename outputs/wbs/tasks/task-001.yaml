@@ -1,0 +1,26 @@
+id: task-001
+title: "Scheletro del progetto, configurazione e Clock"
+description: |
+  Il repository non ha ancora file: creare il progetto Python 3.12 / FastAPI.
+  - Struttura: `app/` (main, config, clock, db, models, domain, services, routers, static) e
+    `tests/`; `pyproject.toml` con dipendenze bloccate (fastapi, uvicorn, sqlalchemy 2.x,
+    pydantic, argon2-cffi, python-multipart, tzdata; test: pytest, httpx).
+  - Factory `create_app(settings, clock)` per sostituire configurazione e Clock nei test.
+  - Configurazione (§1.5): ADMIN_USERNAME/ADMIN_PASSWORD e varianti `_FILE`, APP_TIMEZONE
+    (default Europe/Rome), COOKIE_SECURE, SESSION_IDLE_MINUTES (30), SESSION_MAX_HOURS (8),
+    DATABASE_PATH (/data/app.db). Credenziali mancanti o vuote, o fuso non IANA: avvio fallito
+    con messaggio esplicito. La password non compare in log, repr o messaggi d'errore.
+  - Clock: unica fonte di `oggi()` (data nel fuso applicativo) e `adesso()` (istante con
+    offset); nessun altro modulo chiama `date.today()` o `datetime.now()`. FakeClock per i test.
+  - Disabilitare `/docs`, `/redoc`, `/openapi.json`.
+repos:
+  - gestionale-FE-BE
+depends_on: []
+priority: 1
+dod:
+  - "`pytest` eseguito dalla radice del repository avvia l'intera suite con un solo comando e passa"
+  - "Test: avvio senza username o password (o con valore vuoto) fallisce con un messaggio che nomina la variabile mancante"
+  - "Test: le credenziali sono lette correttamente dalle varianti `_FILE`"
+  - "Test: APP_TIMEZONE non valido fa fallire l'avvio"
+  - "Test: con istante fissato alle 23:30 UTC del 31/12, `oggi()` in Europe/Rome restituisce il 01/01"
+  - "Test: `/docs`, `/redoc`, `/openapi.json` non espongono la documentazione"

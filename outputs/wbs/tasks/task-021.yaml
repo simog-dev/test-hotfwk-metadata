@@ -1,0 +1,17 @@
+id: task-021
+title: "UI prestiti e prestiti scaduti"
+description: |
+  - `/prestiti`: nuovo prestito (ricerca di persona attiva e di copia; devono essere
+    selezionabili anche le copie riservate alla persona scelta), elenco prestiti attivi con
+    ricerca, rinnovo (disabilitato con il motivo se non rinnovabile) e restituzione con esito,
+    mostrando ritardo, blocco e nuova riserva.
+  - `/scaduti`: elenco di RF-014.
+repos:
+  - gestionale-FE-BE
+depends_on: [task-008, task-009, task-010, task-012, task-018]
+priority: 7
+dod:
+  - "Test browser: registrazione di un prestito, anche su copia riservata alla persona scelta"
+  - "Test browser: per una persona non idonea sono mostrati tutti i motivi"
+  - "Test browser: rinnovo e restituzione aggiornano l'elenco; l'esito mostra blocco e riserva"
+  - "Test browser: `/scaduti` mostra i prestiti nell'ordine previsto"

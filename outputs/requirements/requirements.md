@@ -194,8 +194,6 @@ L'elenco è ordinato per tasso di utilizzo decrescente.
 
 ## 2. Requisiti non funzionali
 
-I valori numerici di prestazioni e volumi non sono nel brief: sono soglie proposte **[A-16]**.
-
 ### Prestazioni
 - **RNF-001:** con il volume di riferimento (500 attrezzature, 2.000 copie, 1.000 persone, 20.000 prestiti storici) e un utente, il 95° percentile del tempo di risposta di consultazioni e operazioni singole è ≤ 1 s, misurato in locale.
 - **RNF-002:** con lo stesso volume, il report di utilizzo su 365 giorni risponde in ≤ 3 s.
@@ -257,7 +255,7 @@ I valori numerici di prestazioni e volumi non sono nel brief: sono soglie propos
 | ID | Assunzione |
 |---|---|
 | A-01 | Esiste un solo account amministratore. |
-| A-02 | La sessione scade dopo 30 minuti di inattività. |
+| A-02 | La sessione scade dopo 8 ore sempre. |
 | A-03 | I dati di un'attrezzatura sono codice, nome e descrizione; non sono richieste categorie. |
 | A-04 | Le copie possono essere messe fuori servizio, per conservare lo storico senza eliminarle. |
 | A-05 | Formato, limiti, atomicità e gestione dei duplicati del CSV sono quelli di RF-005. L'importazione non aggiorna record esistenti. |
@@ -266,15 +264,14 @@ I valori numerici di prestazioni e volumi non sono nel brief: sono soglie propos
 | A-08 | I 7 giorni di rinnovo si aggiungono alla scadenza corrente. |
 | A-09 | Si può rinnovare un prestito non scaduto anche se la persona ha un altro prestito scaduto o è bloccata: il brief vieta solo di prenderne altri. |
 | A-10 | I blocchi derivanti da più ritardi non si sommano. Il giorno della restituzione è bloccato, a cui seguono N giorni. |
-| A-11 | Una copia smarrita o danneggiata si chiude con una restituzione, con le normali regole di ritardo e blocco. |
+| A-11 | Una copia smarrita si chiude con "smarrita", danneggiata con "danneggiata", il processo di chiusura è uguale a quello di si chiude una restituzione ma con un'etichetta diversa, con le normali regole di ritardo e blocco. |
 | A-12 | Si può prenotare anche se bloccati o al limite. La riserva spetta comunque al primo in coda; se non diventa idoneo entro il termine, la perde. |
 | A-13 | Non si può prenotare un'attrezzatura che si ha già in prestito, né averne due prenotazioni aperte. È invece ammesso avere in prestito più copie della stessa attrezzatura, se disponibili. |
 | A-14 | I "2 giorni" di riserva sono i due giorni successivi a quello di assegnazione, che è anch'esso utile. |
 | A-15 | L'"utilizzo" è misurato come in RF-015. Per i periodi precedenti l'inserimento delle copie nel sistema non esistono dati. |
-| A-16 | Le soglie di prestazioni e il volume di riferimento sono proposte. |
-| A-17 | Tutti gli utilizzi avvengono con riferimento a un unico fuso orario. |
-| A-18 | L'uso è da computer desktop o portatile; l'ottimizzazione per smartphone non è richiesta. |
-| A-19 | La sola lingua è l'italiano. |
+| A-16 | Tutti gli utilizzi avvengono con riferimento a un unico fuso orario. |
+| A-17 | L'uso è da computer desktop o portatile; l'ottimizzazione per smartphone non è richiesta. |
+| A-18 | La sola lingua è l'italiano. |
 
 ### Vincoli
 - **V-01:** stack tecnologico come in RNF-017; test con pytest.

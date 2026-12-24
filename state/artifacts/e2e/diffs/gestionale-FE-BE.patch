@@ -1,0 +1,1627 @@
+diff --git a/e2e/README.md b/e2e/README.md
+new file mode 100644
+index 0000000..106d3ad
+--- /dev/null
++++ b/e2e/README.md
+@@ -0,0 +1,16 @@
++# Test end-to-end
++
++```sh
++./e2e/run.sh                      # tutta la suite
++./e2e/run.sh e2e/test_ui.py -x    # argomenti di pytest
++```
++
++Richiede Python 3.12. Lo script crea `.venv` se manca, installa le dipendenze `[test]`
++e Chromium. Se mancano le librerie di sistema del browser:
++`.venv/bin/playwright install --with-deps chromium`. Il test dell'immagine è saltato
++senza `docker`.
++
++Ogni test avvia il server reale in un processo separato su un database temporaneo.
++Per le regole sulle date si usa `avvio.py`, che differisce dal comando di produzione solo
++per l'orologio, letto da un file. La suite è separata da `tests/` (`pytest` da solo non
++la esegue).
+diff --git a/e2e/avvio.py b/e2e/avvio.py
+new file mode 100644
+index 0000000..0238bff
+--- /dev/null
++++ b/e2e/avvio.py
+@@ -0,0 +1,33 @@
++"""Avvia l'applicazione reale con l'orologio comandato da un file (RNF-014, 019).
++
++Uso: python e2e/avvio.py PORTA FILE_ORA. L'unica differenza rispetto a
++`uvicorn --factory app.main:create_app` è la fonte di "adesso".
++"""
++
++import os
++import sys
++from datetime import UTC, datetime
++from pathlib import Path
++
++import uvicorn
++
++sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
++
++from app.clock import Clock  # noqa: E402
++from app.config import load_settings  # noqa: E402
++from app.main import create_app  # noqa: E402
++
++
++class ClockDaFile(Clock):
++    def __init__(self, tz, percorso: Path) -> None:
++        super().__init__(tz)
++        self._percorso = percorso
++
++    def _utc_now(self) -> datetime:
++        return datetime.fromisoformat(self._percorso.read_text()).astimezone(UTC)
++
++
++if __name__ == "__main__":
++    settings = load_settings(os.environ)
++    clock = ClockDaFile(settings.timezone, Path(sys.argv[2]))
++    uvicorn.run(create_app(settings, clock), host="127.0.0.1", port=int(sys.argv[1]))
+diff --git a/e2e/conftest.py b/e2e/conftest.py
+new file mode 100644
+index 0000000..45bac82
+--- /dev/null
++++ b/e2e/conftest.py
+@@ -0,0 +1,201 @@
++"""Fixture e2e: un server reale (processo separato, database nuovo) per ogni test."""
++
++import os
++import socket
++import sqlite3
++import subprocess
++import sys
++import time
++from datetime import datetime, timedelta
++from itertools import count
++from pathlib import Path
++from zoneinfo import ZoneInfo
++
++import httpx
++import pytest
++
++RADICE = Path(__file__).resolve().parent.parent
++UTENTE = "admin"
++PASSWORD = "una-password-lunga"
++OGGI = "2026-12-24"
++ROMA = ZoneInfo("Europe/Rome")
++
++
++def porta_libera() -> int:
++    with socket.socket() as presa:
++        presa.bind(("127.0.0.1", 0))
++        return presa.getsockname()[1]
++
++
++def ambiente(**extra) -> dict:
++    """Ambiente senza variabili di configurazione ereditate dalla shell."""
++    prefissi = ("ADMIN_", "APP_", "COOKIE_", "SESSION_", "DATABASE_")
++    env = {k: v for k, v in os.environ.items() if not k.startswith(prefissi)}
++    return env | extra
++
++
++def attendi(url: str, processo: subprocess.Popen, log: Path) -> None:
++    scadenza = time.monotonic() + 20
++    while time.monotonic() < scadenza:
++        assert processo.poll() is None, log.read_text()
++        try:
++            httpx.get(url + "/login", timeout=1)
++            return
++        except httpx.TransportError:
++            time.sleep(0.05)
++    raise AssertionError("server non avviato:\n" + log.read_text())
++
++
++def corpo(risposta: httpx.Response, stato: int = 200):
++    assert risposta.status_code == stato, (
++        f"{risposta.request.method} {risposta.request.url.path}: "
++        f"{risposta.status_code} {risposta.text[:500]}"
++    )
++    return risposta.json() if risposta.content else None
++
++
++class Sistema:
++    def __init__(self, cartella: Path) -> None:
++        self.db = cartella / "app.db"
++        self.file_ora = cartella / "ora.txt"
++        self.log = cartella / "server.log"
++        self.processo = None
++        self.client = None
++        self.env = {}
++        self._n = count(1)
++        self.ora(OGGI)
++
++    # --- ciclo di vita -------------------------------------------------------
++
++    def avvia(self, **env) -> None:
++        self.env = env or self.env
++        porta = porta_libera()
++        self.url = f"http://127.0.0.1:{porta}"
++        configurazione = {
++            "ADMIN_USERNAME": UTENTE,
++            "ADMIN_PASSWORD": PASSWORD,
++            "DATABASE_PATH": str(self.db),
++        } | self.env
++        with self.log.open("a") as uscita:
++            self.processo = subprocess.Popen(
++                [sys.executable, str(RADICE / "e2e" / "avvio.py"), str(porta), str(self.file_ora)],
++                env=ambiente(**configurazione),
++                stdout=uscita,
++                stderr=subprocess.STDOUT,
++            )
++        attendi(self.url, self.processo, self.log)
++
++    def ferma(self) -> None:
++        if self.client:
++            self.client.close()
++            self.client = None
++        if self.processo:
++            self.processo.terminate()
++            self.processo.wait(timeout=10)
++            self.processo = None
++
++    # --- tempo e sessione ----------------------------------------------------
++
++    def ora(self, data: str, orario: str = "12:00:00") -> None:
++        """Imposta "adesso" nel fuso applicativo (non rinnova la sessione)."""
++        istante = datetime.fromisoformat(f"{data}T{orario}").replace(tzinfo=ROMA)
++        self.istante(istante)
++
++    def istante(self, istante: datetime) -> None:
++        temporaneo = self.file_ora.with_suffix(".tmp")
++        temporaneo.write_text(istante.isoformat())
++        temporaneo.replace(self.file_ora)
++
++    def avanza(self, **durata) -> None:
++        attuale = datetime.fromisoformat(self.file_ora.read_text())
++        self.istante(attuale + timedelta(**durata))
++
++    def giorno(self, data: str) -> None:
++        """Passa a un altro giorno e rifà il login (le sessioni scadono)."""
++        self.ora(data)
++        self.accedi()
++
++    def nuovo_client(self, **opzioni) -> httpx.Client:
++        return httpx.Client(base_url=self.url, timeout=60, **opzioni)
++
++    def accedi(self) -> None:
++        if self.client:
++            self.client.close()
++        self.client = self.nuovo_client()
++        dati = corpo(self.client.post("/api/auth/login", json={"username": UTENTE, "password": PASSWORD}))
++        self.client.headers["X-CSRF-Token"] = dati["csrf_token"]
++
++    # --- scorciatoie sulle API -----------------------------------------------
++
++    def get(self, percorso, stato=200, **kw):
++        return corpo(self.client.get(percorso, **kw), stato)
++
++    def post(self, percorso, dati=None, stato=200, **kw):
++        if dati is not None:
++            kw["json"] = dati
++        return corpo(self.client.post(percorso, **kw), stato)
++
++    def put(self, percorso, dati, stato=200):
++        return corpo(self.client.put(percorso, json=dati), stato)
++
++    def delete(self, percorso, stato=204):
++        return corpo(self.client.delete(percorso), stato)
++
++    def errore(self, metodo, percorso, stato, codice, **kw) -> dict:
++        errore = corpo(self.client.request(metodo, percorso, **kw), stato)["error"]
++        assert errore["code"] == codice, errore
++        assert errore["message"]
++        return errore
++
++    def attrezzatura(self, codice=None, nome="Proiettore", descrizione=None) -> int:
++        dati = {"codice": codice or f"ATT-{next(self._n)}", "nome": nome, "descrizione": descrizione}
++        return self.post("/api/attrezzature", dati, 201)["id"]
++
++    def copia(self, attrezzatura_id, inventario=None) -> int:
++        dati = {"codice_inventario": inventario or f"INV-{next(self._n):04}"}
++        return self.post(f"/api/attrezzature/{attrezzatura_id}/copie", dati, 201)["id"]
++
++    def con_copie(self, numero=1, **kw):
++        attrezzatura = self.attrezzatura(**kw)
++        return attrezzatura, [self.copia(attrezzatura) for _ in range(numero)]
++
++    def persona(self, nome="Anna", cognome="Verdi", email=None) -> int:
++        email = email or f"p{next(self._n)}@example.org"
++        return self.post("/api/persone", {"nome": nome, "cognome": cognome, "email": email}, 201)["id"]
++
++    def presta(self, persona_id, copia_id) -> dict:
++        return self.post("/api/prestiti", {"persona_id": persona_id, "copia_id": copia_id}, 201)
++
++    def rendi(self, prestito_id, esito=None) -> dict:
++        return self.post(f"/api/prestiti/{prestito_id}/restituzione", {"esito": esito} if esito else None)
++
++    def prenota(self, persona_id, attrezzatura_id) -> dict:
++        dati = {"persona_id": persona_id, "attrezzatura_id": attrezzatura_id}
++        return self.post("/api/prenotazioni", dati, 201)
++
++    def importa(self, contenuto, stato=200):
++        if isinstance(contenuto, str):
++            contenuto = contenuto.encode()
++        file = {"file": ("catalogo.csv", contenuto, "text/csv")}
++        return self.post("/api/importazioni/catalogo", stato=stato, files=file)
++
++    def stati_copie(self, attrezzatura_id) -> dict:
++        copie = self.get(f"/api/attrezzature/{attrezzatura_id}")["copie"]
++        return {c["id"]: c["stato"] for c in copie}
++
++    def sql(self, query, *parametri) -> list[tuple]:
++        """Lettura diretta degli effetti persistiti."""
++        connessione = sqlite3.connect(self.db, timeout=10)
++        try:
++            return connessione.execute(query, parametri).fetchall()
++        finally:
++            connessione.close()
++
++
++@pytest.fixture
++def sistema(tmp_path):
++    s = Sistema(tmp_path)
++    s.avvia()
++    s.accedi()
++    yield s
++    s.ferma()
+diff --git a/e2e/run.sh b/e2e/run.sh
+new file mode 100755
+index 0000000..b654d02
+--- /dev/null
++++ b/e2e/run.sh
+@@ -0,0 +1,11 @@
++#!/bin/sh
++# Suite end-to-end: ./e2e/run.sh [argomenti di pytest]
++set -e
++cd "$(dirname "$0")/.."
++if [ ! -x .venv/bin/python ]; then
++    python3.12 -m venv .venv
++fi
++.venv/bin/python -c 'import pytest_playwright, app' 2>/dev/null || .venv/bin/pip install -q -e ".[test]"
++.venv/bin/playwright install chromium
++# `testpaths` e non un argomento: così si può indicare un singolo file o test.
++exec .venv/bin/python -m pytest -o testpaths=e2e -p no:cacheprovider "$@"
+diff --git a/e2e/test_accesso.py b/e2e/test_accesso.py
+new file mode 100644
+index 0000000..ff7d90d
+--- /dev/null
++++ b/e2e/test_accesso.py
+@@ -0,0 +1,196 @@
++"""RF-001, RF-002, BR-01..BR-04, §2.2 e §2.10."""
++
++from datetime import datetime
++
++import pytest
++from conftest import PASSWORD, UTENTE, corpo
++
++PROTETTE = [
++    ("GET", "/api/auth/session"), ("POST", "/api/auth/logout"),
++    ("GET", "/api/attrezzature"), ("POST", "/api/attrezzature"), ("GET", "/api/attrezzature/1"),
++    ("PUT", "/api/attrezzature/1"), ("DELETE", "/api/attrezzature/1"),
++    ("POST", "/api/attrezzature/1/copie"), ("GET", "/api/copie"),
++    ("POST", "/api/copie/1/fuori-servizio"), ("POST", "/api/copie/1/riattiva"),
++    ("DELETE", "/api/copie/1"), ("POST", "/api/importazioni/catalogo"),
++    ("GET", "/api/persone"), ("POST", "/api/persone"), ("GET", "/api/persone/1"),
++    ("GET", "/api/persone/1/prestiti"), ("PUT", "/api/persone/1"),
++    ("POST", "/api/persone/1/disattiva"), ("POST", "/api/persone/1/riattiva"),
++    ("DELETE", "/api/persone/1"), ("GET", "/api/prestiti"), ("POST", "/api/prestiti"),
++    ("GET", "/api/prestiti/scaduti"), ("POST", "/api/prestiti/1/rinnovo"),
++    ("POST", "/api/prestiti/1/restituzione"), ("POST", "/api/prenotazioni"),
++    ("POST", "/api/prenotazioni/1/annulla"), ("GET", "/api/riserve"),
++    ("GET", "/api/report/utilizzo?dal=2026-12-01&al=2026-12-24"),
++]
++PAGINE = ["/", "/attrezzature", "/attrezzature/1", "/importa", "/persone", "/persone/1",
++          "/prestiti", "/scaduti", "/riserve", "/report"]
++
++
++def login(client, username=UTENTE, password=PASSWORD):
++    return client.post("/api/auth/login", json={"username": username, "password": password})
++
++
++def test_login_crea_sessione_nuova_con_cookie_protetto(sistema):
++    with sistema.nuovo_client() as a, sistema.nuovo_client() as b:
++        prima, seconda = login(a), login(b)
++    attributi = prima.headers["set-cookie"].lower()
++    assert "httponly" in attributi and "samesite=strict" in attributi and "path=/" in attributi
++    assert "secure" not in attributi
++    assert prima.cookies["session"] != seconda.cookies["session"]
++    assert prima.json()["csrf_token"] != seconda.json()["csrf_token"]
++    assert len(prima.cookies["session"]) >= 22  # >= 128 bit
++    assert prima.json()["username"] == UTENTE
++
++
++def test_cookie_secure_configurabile(sistema):
++    sistema.ferma()
++    sistema.avvia(COOKIE_SECURE="true")
++    with sistema.nuovo_client() as client:
++        assert "secure" in login(client).headers["set-cookie"].lower()
++
++
++def test_sessione_restituisce_token_e_data_nel_fuso(sistema):
++    dati = sistema.get("/api/auth/session")
++    assert dati == {"username": UTENTE, "csrf_token": sistema.client.headers["X-CSRF-Token"],
++                    "oggi": "2026-12-24"}
++    sistema.istante(datetime.fromisoformat("2026-12-24T23:30:00+00:00"))
++    sistema.accedi()
++    assert sistema.get("/api/auth/session")["oggi"] == "2026-12-25"  # Europe/Rome
++
++
++def test_credenziali_errate_stesso_messaggio(sistema):
++    with sistema.nuovo_client() as client:
++        utente = corpo(login(client, username="altro"), 401)["error"]
++        password = corpo(login(client, password="sbagliata"), 401)["error"]
++    assert utente == password == {"code": "CREDENZIALI_NON_VALIDE",
++                                  "message": "Username o password non validi"}
++
++
++def test_login_tipo_e_validazione(sistema):
++    with sistema.nuovo_client() as client:
++        r = client.post("/api/auth/login", data={"username": UTENTE, "password": PASSWORD})
++        assert corpo(r, 415)["error"]["code"] == "TIPO_NON_SUPPORTATO"
++        for dati in ({}, {"username": UTENTE}, {"username": UTENTE, "password": PASSWORD, "x": 1},
++                     {"username": "a" * 101, "password": "x"}, {"username": UTENTE, "password": "x" * 201}):
++            assert corpo(client.post("/api/auth/login", json=dati), 422)["error"]["code"] == "VALIDAZIONE"
++        assert login(client, username=f"  {UTENTE}  ").status_code == 200
++        assert login(client, password=f" {PASSWORD} ").status_code == 401  # password non ripulita
++
++
++def test_blocco_dopo_cinque_fallimenti(sistema):
++    with sistema.nuovo_client() as client:
++        for _ in range(5):
++            assert login(client, password="no").status_code == 401
++        r = login(client)
++        assert corpo(r, 429)["error"]["code"] == "TROPPI_TENTATIVI"
++        assert r.headers["retry-after"] == "300"
++        sistema.avanza(minutes=4)
++        assert login(client, password="no").headers["retry-after"] == "60"
++        sistema.avanza(minutes=1)  # i tentativi rifiutati non hanno prolungato il blocco
++        assert login(client).status_code == 200
++
++
++def test_login_riuscito_azzera_e_finestra_di_cinque_minuti(sistema):
++    with sistema.nuovo_client() as client:
++        for _ in range(2):
++            for _ in range(4):
++                assert login(client, password="no").status_code == 401
++            assert login(client).status_code == 200
++        for _ in range(4):
++            login(client, password="no")
++        sistema.avanza(minutes=6)
++        assert login(client, password="no").status_code == 401
++        assert login(client).status_code == 200
++
++
++def test_scadenza_per_inattivita(sistema):
++    sistema.avanza(minutes=29, seconds=59)
++    sistema.get("/api/auth/session")
++    sistema.avanza(minutes=29, seconds=59)  # l'attività ha azzerato il conteggio
++    sistema.get("/api/auth/session")
++    sistema.avanza(minutes=30)
++    sistema.errore("GET", "/api/auth/session", 401, "NON_AUTENTICATO")
++    assert sistema.client.get("/prestiti").headers["location"] == "/login"
++
++
++def test_durata_massima_otto_ore(sistema):
++    for _ in range(19):  # 7h55 con attività continua
++        sistema.avanza(minutes=25)
++        sistema.get("/api/auth/session")
++    sistema.avanza(minutes=5)
++    sistema.errore("GET", "/api/auth/session", 401, "NON_AUTENTICATO")
++
++
++def test_durate_sessione_configurabili(sistema):
++    sistema.ferma()
++    sistema.avvia(SESSION_IDLE_MINUTES="1", SESSION_MAX_HOURS="1")
++    sistema.accedi()
++    sistema.avanza(seconds=61)
++    sistema.errore("GET", "/api/auth/session", 401, "NON_AUTENTICATO")
++
++
++def test_logout_invalida_la_sessione(sistema):
++    cookie = sistema.client.cookies["session"]
++    r = sistema.client.post("/api/auth/logout")
++    assert r.status_code == 204 and "max-age=0" in r.headers["set-cookie"].lower()
++    with sistema.nuovo_client(cookies={"session": cookie}) as vecchio:
++        assert vecchio.get("/api/auth/session").status_code == 401
++
++
++def test_riavvio_chiude_le_sessioni_e_conserva_i_dati(sistema):
++    persona = sistema.persona()
++    cookie = sistema.client.cookies["session"]
++    sistema.ferma()
++    sistema.avvia()
++    with sistema.nuovo_client(cookies={"session": cookie}) as vecchio:
++        assert vecchio.get("/api/auth/session").status_code == 401
++    sistema.accedi()
++    assert sistema.get(f"/api/persone/{persona}")["id"] == persona
++
++
++@pytest.mark.parametrize("metodo,percorso", PROTETTE)
++def test_api_senza_sessione_401(sistema, metodo, percorso):
++    with sistema.nuovo_client() as anonimo:
++        assert corpo(anonimo.request(metodo, percorso), 401)["error"]["code"] == "NON_AUTENTICATO"
++
++
++def test_csrf_richiesto_per_ogni_modifica(sistema):
++    for metodo, percorso in PROTETTE:
++        if metodo == "GET":
++            continue
++        for token in ("", "errato"):
++            r = sistema.client.request(metodo, percorso, headers={"X-CSRF-Token": token})
++            assert corpo(r, 403)["error"]["code"] == "CSRF_NON_VALIDO", (metodo, percorso)
++    assert sistema.get("/api/persone")["total"] == 0
++
++
++def test_pagine_e_risorse_protette(sistema):
++    with sistema.nuovo_client() as anonimo:
++        for percorso in [*PAGINE, "/static/js/api.js", "/static/pagine/prestiti.html",
++                         "/docs", "/openapi.json", "/redoc", "/inesistente"]:
++            r = anonimo.get(percorso)
++            assert (r.status_code, r.headers.get("location")) == (303, "/login"), percorso
++        for percorso in ["/login", "/static/login/login.js", "/static/login/base.css",
++                         "/static/login/login.css"]:
++            assert anonimo.get(percorso).status_code == 200, percorso
++    for percorso in [*PAGINE, "/login", "/static/js/api.js"]:
++        assert sistema.client.get(percorso).status_code == 200, percorso
++    for percorso in ["/inesistente", "/docs", "/redoc", "/openapi.json", "/static/no.js",
++                     "/attrezzature/abc"]:
++        assert sistema.client.get(percorso).status_code == 404, percorso
++
++
++def test_pagina_persona_con_id_non_valido_e_404(sistema):
++    """§2.10: con sessione, una pagina inesistente risponde 404."""
++    assert sistema.client.get("/persone/abc").status_code == 404
++
++
++def test_password_e_token_non_compaiono_nei_log(sistema):
++    token = sistema.client.cookies["session"]
++    csrf = sistema.client.headers["X-CSRF-Token"]
++    with sistema.nuovo_client() as client:
++        login(client, password="segreto-errato-xyz")
++    sistema.persona()
++    sistema.ferma()
++    log = sistema.log.read_text()
++    for segreto in (PASSWORD, "segreto-errato-xyz", token, csrf):
++        assert segreto not in log
+diff --git a/e2e/test_catalogo.py b/e2e/test_catalogo.py
+new file mode 100644
+index 0000000..eb4359f
+--- /dev/null
++++ b/e2e/test_catalogo.py
+@@ -0,0 +1,118 @@
++"""RF-003, RF-004, RF-013, BR-07..BR-09."""
++
++
++def test_ciclo_di_vita_attrezzatura(sistema):
++    r = sistema.client.post("/api/attrezzature", json={"codice": "  PRJ-01 ", "nome": " Proiettore ",
++                                                       "descrizione": "   "})
++    dati = r.json()
++    assert r.status_code == 201 and r.headers["location"] == f"/api/attrezzature/{dati['id']}"
++    assert dati == {"id": dati["id"], "codice": "PRJ-01", "nome": "Proiettore", "descrizione": None}
++    url = f"/api/attrezzature/{dati['id']}"
++    nuovo = {"codice": "prj-01", "nome": "Videoproiettore", "descrizione": "HD"}
++    assert sistema.put(url, nuovo) == {"id": dati["id"], **nuovo}
++    assert sistema.sql("select codice, nome, descrizione from attrezzatura") == [("prj-01", "Videoproiettore", "HD")]
++    sistema.delete(url)
++    sistema.errore("GET", url, 404, "ATTREZZATURA_NON_TROVATA")
++    sistema.errore("PUT", url, 404, "ATTREZZATURA_NON_TROVATA", json=nuovo)
++    sistema.errore("DELETE", url, 404, "ATTREZZATURA_NON_TROVATA")
++
++
++def test_validazione_campi(sistema):
++    for dati, campo in [({"nome": "n"}, "codice"), ({"codice": " ", "nome": "n"}, "codice"),
++                        ({"codice": "x" * 51, "nome": "n"}, "codice"),
++                        ({"codice": "c", "nome": "x" * 201}, "nome"),
++                        ({"codice": "c", "nome": "n", "descrizione": "x" * 2001}, "descrizione"),
++                        ({"codice": "c", "nome": "n", "extra": 1}, "extra")]:
++        errore = sistema.errore("POST", "/api/attrezzature", 422, "VALIDAZIONE", json=dati)
++        assert errore["details"][0]["campo"] == campo, errore
++    sistema.post("/api/attrezzature", {"codice": "x" * 50, "nome": "y" * 200, "descrizione": "z" * 2000}, 201)
++    for query in ("page=0", "page_size=0", "page_size=201", "page=a", "altro=1", "q=" + "a" * 201):
++        sistema.errore("GET", f"/api/attrezzature?{query}", 422, "VALIDAZIONE")
++    sistema.errore("GET", "/api/attrezzature/0", 422, "VALIDAZIONE")
++
++
++def test_unicita_con_casefold_unicode(sistema):
++    primo, secondo = sistema.attrezzatura("STRASSE-È"), sistema.attrezzatura("B")
++    for codice in ("straße-è", " Strasse-È "):
++        sistema.errore("POST", "/api/attrezzature", 409, "CODICE_DUPLICATO", json={"codice": codice, "nome": "n"})
++    sistema.errore("PUT", f"/api/attrezzature/{secondo}", 409, "CODICE_DUPLICATO",
++                   json={"codice": "strasse-è", "nome": "n"})
++    sistema.copia(primo, "Inv-Ä")
++    sistema.errore("POST", f"/api/attrezzature/{secondo}/copie", 409, "CODICE_INVENTARIO_DUPLICATO",
++                   json={"codice_inventario": "INV-ä"})
++
++
++def test_ricerca_ordinamento_e_paginazione(sistema):
++    sistema.attrezzatura("B2", "Èlica 100%")
++    sistema.attrezzatura("A1", "zaino_x")
++    sistema.attrezzatura("A2", "Antenna")
++    sistema.attrezzatura("A0", "antenna")
++    codici = lambda **p: [i["codice"] for i in sistema.get("/api/attrezzature", params=p)["items"]]
++    assert codici()[:2] == ["A0", "A2"]
++    assert codici(q="èLICA") == ["B2"] and codici(q="a1") == ["A1"]
++    assert codici(q="%") == ["B2"] and codici(q="_") == ["A1"]
++    pagina = sistema.get("/api/attrezzature", params={"page": 2, "page_size": 3})
++    assert (pagina["page"], pagina["page_size"], pagina["total"], len(pagina["items"])) == (2, 3, 4, 1)
++    assert sistema.get("/api/attrezzature", params={"page": 10**30})["items"] == []
++
++
++def test_copie_stati_conteggi_e_dettaglio(sistema):
++    att, (c1, c2, c3, c4) = sistema.con_copie(4)
++    anna, luca, sara = sistema.persona("Anna"), sistema.persona("Luca"), sistema.persona("Sara")
++    prestito = sistema.presta(anna, c1)
++    for c in (c2, c3):
++        sistema.presta(luca, c)
++    r = sistema.post(f"/api/copie/{c4}/fuori-servizio")
++    assert r["stato"] == "FUORI_SERVIZIO" and r["effetto_prenotazione"] is None
++    sistema.prenota(sara, att)
++    dettaglio = sistema.get(f"/api/attrezzature/{att}")
++    assert dettaglio["conteggi"] == {"in_servizio": 3, "disponibili": 0, "in_prestito": 3, "riservate": 0, "in_attesa": 1}
++    copie = {c["id"]: c for c in dettaglio["copie"]}
++    assert copie[c1]["persona"]["id"] == anna and copie[c1]["scadenza"] == "2027-01-07"
++    assert copie[c1]["prestito_id"] == prestito["id"] and copie[c1]["eliminabile"] is False
++    assert copie[c4]["persona"] is None and copie[c4]["scadenza"] is None and copie[c4]["eliminabile"]
++    assert dettaglio["coda"][0]["posizione"] == 1 and dettaglio["coda"][0]["creata_il"].endswith("+01:00")
++    voce = sistema.get("/api/attrezzature")["items"][0]
++    assert voce["copie"] == {"in_servizio": 3, "disponibili": 0, "in_prestito": 3, "riservate": 0}
++    assert voce["in_attesa"] == 1
++
++
++def test_ricerca_copie(sistema):
++    att = sistema.attrezzatura("CAM-01", "Fotocamera")
++    a, b = sistema.copia(att, "INV-B"), sistema.copia(att, "INV-A")
++    altra = sistema.attrezzatura("TAB", "Tablet")
++    sistema.copia(altra, "T-1")
++    sistema.presta(sistema.persona(), a)
++    ids = lambda **p: [i["id"] for i in sistema.get("/api/copie", params=p)["items"]]
++    assert ids(q="fotocam") == [b, a] and ids(q="cam-01", stato="DISPONIBILE") == [b]
++    assert ids(attrezzatura_id=att, stato="IN_PRESTITO") == [a]
++    assert sistema.get("/api/copie", params={"q": "INV-A"})["items"][0]["attrezzatura"] == {
++        "id": att, "codice": "CAM-01", "nome": "Fotocamera"}
++    sistema.errore("GET", "/api/copie?stato=ALTRO", 422, "VALIDAZIONE")
++
++
++def test_fuori_servizio_riattiva_ed_eliminazione(sistema):
++    att, (c1, c2) = sistema.con_copie(2)
++    sistema.presta(sistema.persona(), c1)
++    sistema.errore("POST", f"/api/copie/{c1}/fuori-servizio", 409, "COPIA_IN_PRESTITO")
++    sistema.errore("POST", f"/api/copie/{c2}/riattiva", 409, "COPIA_GIA_IN_SERVIZIO")
++    sistema.post(f"/api/copie/{c2}/fuori-servizio")
++    sistema.errore("POST", f"/api/copie/{c2}/fuori-servizio", 409, "COPIA_GIA_FUORI_SERVIZIO")
++    assert sistema.sql("select data_fine, motivo_fine from periodo_servizio where copia_id=?", c2) == [("2026-12-24", "RITIRATA")]
++    assert sistema.post(f"/api/copie/{c2}/riattiva")["stato"] == "DISPONIBILE"
++    sistema.errore("DELETE", f"/api/copie/{c1}", 409, "COPIA_NON_ELIMINABILE")
++    sistema.delete(f"/api/copie/{c2}")
++    assert sistema.sql("select count(*) from periodo_servizio where copia_id=?", c2) == [(0,)]
++    for metodo, percorso in [("DELETE", ""), ("POST", "/fuori-servizio"), ("POST", "/riattiva")]:
++        sistema.errore(metodo, f"/api/copie/999{percorso}", 404, "COPIA_NON_TROVATA")
++    sistema.errore("POST", "/api/attrezzature/999/copie", 404, "ATTREZZATURA_NON_TROVATA", json={"codice_inventario": "z"})
++
++
++def test_attrezzatura_non_eliminabile_con_motivi(sistema):
++    att, (c,) = sistema.con_copie(1)
++    motivi = lambda: {d["motivo"] for d in sistema.errore(
++        "DELETE", f"/api/attrezzature/{att}", 409, "ATTREZZATURA_NON_ELIMINABILE")["details"]}
++    assert motivi() == {"HA_COPIE"}
++    sistema.presta(sistema.persona(), c)
++    sistema.prenota(sistema.persona(), att)
++    assert motivi() == {"HA_COPIE", "HA_PRESTITI", "HA_PRENOTAZIONI"}
+diff --git a/e2e/test_distribuzione.py b/e2e/test_distribuzione.py
+new file mode 100644
+index 0000000..e5315b9
+--- /dev/null
++++ b/e2e/test_distribuzione.py
+@@ -0,0 +1,77 @@
++"""Avvio reale: comando di produzione, configurazione (§1.5) e immagine Docker."""
++
++import shutil
++import subprocess
++import sys
++import uuid
++
++import httpx
++import pytest
++from conftest import PASSWORD, RADICE, UTENTE, ambiente, attendi, porta_libera
++
++COMANDO = [sys.executable, "-m", "uvicorn", "--factory", "app.main:create_app"]
++
++
++@pytest.mark.parametrize("env,testo", [
++    ({"ADMIN_PASSWORD": "x"}, "ADMIN_USERNAME"),
++    ({"ADMIN_USERNAME": "a"}, "ADMIN_PASSWORD"),
++    ({"ADMIN_USERNAME": "a", "ADMIN_PASSWORD": ""}, "ADMIN_PASSWORD"),
++    ({"ADMIN_USERNAME": "a", "ADMIN_PASSWORD": "x", "APP_TIMEZONE": "Marte/Base"}, "APP_TIMEZONE"),
++])
++def test_avvio_fallisce_con_messaggio(tmp_path, env, testo):
++    r = subprocess.run([*COMANDO, "--port", str(porta_libera())], cwd=RADICE, capture_output=True, text=True,
++                       timeout=30, env=ambiente(DATABASE_PATH=str(tmp_path / "a.db"), **env))
++    assert r.returncode != 0 and testo in r.stderr
++
++
++def test_comando_di_produzione_con_credenziali_da_file(tmp_path):
++    (tmp_path / "u").write_text(UTENTE + "\n")
++    (tmp_path / "p").write_text(PASSWORD + "\n")
++    porta, log = porta_libera(), tmp_path / "log"
++    with log.open("w") as uscita:
++        processo = subprocess.Popen(
++            [*COMANDO, "--port", str(porta)], cwd=RADICE, stdout=uscita, stderr=subprocess.STDOUT,
++            env=ambiente(ADMIN_USERNAME_FILE=str(tmp_path / "u"), ADMIN_PASSWORD_FILE=str(tmp_path / "p"),
++                         DATABASE_PATH=str(tmp_path / "a.db")))
++    try:
++        url = f"http://127.0.0.1:{porta}"
++        attendi(url, processo, log)
++        r = httpx.post(url + "/api/auth/login", json={"username": UTENTE, "password": PASSWORD})
++        assert r.status_code == 200
++    finally:
++        processo.terminate()
++        processo.wait(timeout=10)
++    assert PASSWORD not in log.read_text() and PASSWORD.encode() not in (tmp_path / "a.db").read_bytes()
++
++
++# La richiesta parte dall'interno del container: non serve pubblicare porte.
++SONDA = """
++import json, time, urllib.request as u
++for _ in range(100):
++    try:
++        r = u.urlopen(u.Request('http://127.0.0.1:8000/api/auth/login',
++            json.dumps({'username': '%s', 'password': '%s'}).encode(), {'Content-Type': 'application/json'}))
++        print(r.status); break
++    except OSError:
++        time.sleep(0.2)
++""" % (UTENTE, PASSWORD)
++
++
++@pytest.mark.skipif(shutil.which("docker") is None, reason="docker non disponibile")
++def test_immagine_docker_parte_e_scrive_sul_volume():
++    nome = f"e2e-{uuid.uuid4().hex[:8]}"
++    docker = lambda *a, **k: subprocess.run(["docker", *a], capture_output=True, text=True, timeout=600, **k)
++    build = docker("build", "-t", "e2e-gestionale", str(RADICE))
++    assert build.returncode == 0, build.stderr[-2000:]
++    try:
++        avvio = docker("run", "-d", "--name", nome, "-v", f"{nome}:/data",
++                       "-e", f"ADMIN_USERNAME={UTENTE}", "-e", f"ADMIN_PASSWORD={PASSWORD}", "e2e-gestionale")
++        assert avvio.returncode == 0, avvio.stderr
++        sonda = docker("exec", nome, "python", "-c", SONDA)
++        assert sonda.stdout.strip() == "200", sonda.stderr + docker("logs", nome).stderr
++        assert docker("exec", nome, "sh", "-c", "test -s /data/app.db && id -u").stdout.strip() == "10001"
++    finally:
++        docker("rm", "-f", nome)
++        docker("volume", "rm", nome)
++    senza = docker("run", "--rm", "e2e-gestionale")
++    assert senza.returncode != 0 and "ADMIN_USERNAME" in senza.stderr
+diff --git a/e2e/test_importazione.py b/e2e/test_importazione.py
+new file mode 100644
+index 0000000..1a77f52
+--- /dev/null
++++ b/e2e/test_importazione.py
+@@ -0,0 +1,98 @@
++"""RF-005, §2.5, §4.7, BR-30..BR-33."""
++
++import time
++
++H = "codice_attrezzatura,nome,descrizione,codice_inventario\n"
++
++
++def conteggi(sistema):
++    return sistema.sql("select (select count(*) from attrezzatura), (select count(*) from copia), "
++                       "(select count(*) from periodo_servizio)")[0]
++
++
++def errori(sistema, contenuto):
++    esito = sistema.importa(contenuto, 422)["error"]
++    assert esito["code"] == "CSV_NON_VALIDO", esito
++    return [(d["riga"], d["campo"]) for d in esito["details"]]
++
++
++def test_esempio_della_specifica(sistema):
++    csv = H + 'TAB-01,Tablet,"Schermo 10"", Wi-Fi",INV-0100\nTAB-01,Tablet,"Schermo 10"", Wi-Fi",INV-0101\n'
++    assert sistema.importa(csv) == {"attrezzature_create": 1, "copie_create": 2, "riserve_assegnate": 0}
++    assert sistema.sql("select descrizione from attrezzatura") == [('Schermo 10", Wi-Fi',)]
++    assert conteggi(sistema) == (1, 2, 2)
++    assert {c["stato"] for c in sistema.get("/api/copie")["items"]} == {"DISPONIBILE"}
++
++
++def test_bom_crlf_multilinea_righe_vuote_finali(sistema):
++    csv = "\ufeff" + H.replace("\n", "\r\n") + 'A,Nome,"riga uno\r\nriga due",I1\r\n\r\n,,,\r\n\r\n'
++    assert sistema.importa(csv.encode())["copie_create"] == 1
++    assert errori(sistema, H + 'B,n,"a\nb\nc",I2\nB,,"a\nb\nc",I3\n') == [(3, "nome")]
++
++
++def test_sola_intestazione(sistema):
++    assert sistema.importa(H) == {"attrezzature_create": 0, "copie_create": 0, "riserve_assegnate": 0}
++
++
++def test_file_non_valido(sistema):
++    assert errori(sistema, b"")[0][0] == 1
++    assert errori(sistema, "codice,nome,descrizione,codice_inventario\n")[0] == (1, "intestazione")
++    assert errori(sistema, "nome,codice_attrezzatura,descrizione,codice_inventario\n")[0] == (1, "intestazione")
++    assert errori(sistema, (H + "A,Città,,I1\n").encode("utf-16"))
++    assert errori(sistema, (H + "A,Città,,I1\n").encode("latin-1"))
++    assert errori(sistema, H + 'A,n,"aperte,I1\n')
++    assert conteggi(sistema) == (0, 0, 0)
++
++
++def test_tutti_gli_errori_e_nessuna_scrittura(sistema):
++    att = sistema.attrezzatura("OLD")
++    sistema.copia(att, "GIA")
++    csv = (H + "N,Nome,,I1\n"            # 2
++           + "N,Nome,,i1\n"              # 3 ripetuto
++           + "M,,,I2\n"                  # 4 nome mancante
++           + "M,x,,gia\n"                # 5 già in catalogo
++           + "N,Altro,diversa,I3\n"      # 6 nome e descrizione diversi
++           + "A,b\n"                     # 7 campi
++           + "\n"                        # 8 vuota intermedia
++           + f"{'c' * 51},n,{'d' * 2001},{'i' * 51}\n")  # 9
++    trovati = errori(sistema, csv)
++    assert set(trovati) == {(3, "codice_inventario"), (4, "nome"), (5, "codice_inventario"), (6, "nome"),
++                            (6, "descrizione"), (7, "riga"), (8, "riga"), (9, "codice_attrezzatura"),
++                            (9, "descrizione"), (9, "codice_inventario")}, trovati
++    assert conteggi(sistema) == (1, 1, 1)
++
++
++def test_codice_esistente_aggiunge_senza_aggiornare(sistema):
++    sistema.attrezzatura("PRJ", "Originale", "desc")
++    esito = sistema.importa(H + "prj,Altro nome,altra,N1\n")
++    assert esito == {"attrezzature_create": 0, "copie_create": 1, "riserve_assegnate": 0}
++    assert sistema.sql("select nome, descrizione from attrezzatura") == [("Originale", "desc")]
++
++
++def test_importazione_assegna_le_code_in_ordine_di_riga(sistema):
++    att, (c,) = sistema.con_copie(1, codice="Q")
++    sistema.presta(sistema.persona(), c)
++    primo, secondo = sistema.persona(), sistema.persona()
++    sistema.prenota(primo, att)
++    sistema.prenota(secondo, att)
++    esito = sistema.importa(H + "Q,n,,Z9\nQ,n,,A1\nQ,n,,M5\n")
++    assert esito == {"attrezzature_create": 0, "copie_create": 3, "riserve_assegnate": 2}
++    riserve = sistema.get("/api/riserve")["items"]
++    assert [(r["persona"]["id"], r["copia"]["codice_inventario"]) for r in riserve] == [(primo, "Z9"), (secondo, "A1")]
++
++
++def test_richieste_non_valide(sistema):
++    sistema.errore("POST", "/api/importazioni/catalogo", 415, "TIPO_NON_SUPPORTATO", json={})
++    for file in ({"altro": ("a.csv", b"x")}, {"file": (None, "testo")}):
++        sistema.errore("POST", "/api/importazioni/catalogo", 422, "VALIDAZIONE", files=file)
++    for dimensione in (5 * 1024 * 1024 + 1, 20 * 1024 * 1024):
++        assert sistema.importa(b"x" * dimensione, 413)["error"]["code"] == "FILE_TROPPO_GRANDE"
++
++
++def test_limite_righe_e_tempo_di_importazione(sistema):
++    righe = [f"A{i // 10},Nome {i // 10},,I{i}\n" for i in range(5001)]
++    assert errori(sistema, H + "".join(righe))
++    assert conteggi(sistema) == (0, 0, 0)
++    inizio = time.monotonic()
++    assert sistema.importa(H + "".join(righe[:5000]))["copie_create"] == 5000
++    assert time.monotonic() - inizio <= 30  # BR-52
+diff --git a/e2e/test_persone.py b/e2e/test_persone.py
+new file mode 100644
+index 0000000..bb15328
+--- /dev/null
++++ b/e2e/test_persone.py
+@@ -0,0 +1,79 @@
++"""RF-006, RF-007, BR-06, BR-07, BR-09."""
++
++
++def dati(email="anna.verdi@example.org", nome="Anna", cognome="Verdi"):
++    return {"nome": nome, "cognome": cognome, "email": email}
++
++
++def test_anagrafica_e_validazione(sistema):
++    r = sistema.client.post("/api/persone", json=dati(" Anna.Verdi@example.org ", " Anna "))
++    persona = r.json()
++    assert r.status_code == 201 and r.headers["location"] == f"/api/persone/{persona['id']}"
++    assert persona == {"id": persona["id"], **dati("Anna.Verdi@example.org"), "attiva": True}
++    url = f"/api/persone/{persona['id']}"
++    sistema.errore("POST", "/api/persone", 409, "EMAIL_DUPLICATA", json=dati())
++    altra = sistema.persona()
++    sistema.errore("PUT", f"/api/persone/{altra}", 409, "EMAIL_DUPLICATA", json=dati())
++    assert sistema.put(url, dati(cognome="Verdi Sala"))["cognome"] == "Verdi Sala"
++    for errati in [dati(email="senza-chiocciola"), dati(email="a@b"), dati(email="a b@c.it"),
++                   dati(email="a" * 250 + "@b.it"), dati(nome=" "), dati(nome="x" * 101),
++                   dati(cognome="x" * 101), {**dati(), "attiva": False}]:
++        sistema.errore("POST", "/api/persone", 422, "VALIDAZIONE", json=errati)
++    for metodo, percorso, extra in [("GET", "", {}), ("GET", "/prestiti", {}), ("PUT", "", {"json": dati("z@z.it")}),
++                                    ("DELETE", "", {}), ("POST", "/disattiva", {}), ("POST", "/riattiva", {})]:
++        sistema.errore(metodo, f"/api/persone/999{percorso}", 404, "PERSONA_NON_TROVATA", **extra)
++
++
++def test_ricerca_filtro_ordine(sistema):
++    sistema.persona("Zoe", "Èmili", "zoe@x.it")
++    sistema.persona("Bruno", "Alfa", "br_uno@x.it")
++    terzo = sistema.persona("anna", "alfa", "an@x.it")
++    cognomi = lambda **p: [(i["cognome"], i["nome"]) for i in sistema.get("/api/persone", params=p)["items"]]
++    assert cognomi()[:2] == [("alfa", "anna"), ("Alfa", "Bruno")]
++    assert cognomi(q="bruno ALFA") == [("Alfa", "Bruno")] and cognomi(q="èMIL") == [("Èmili", "Zoe")]
++    assert cognomi(q="_") == [("Alfa", "Bruno")] and cognomi(q="%") == []
++    sistema.post(f"/api/persone/{terzo}/disattiva")
++    assert cognomi(attiva=False) == [("alfa", "anna")] and len(cognomi(attiva=True)) == 2
++
++
++def test_scheda_e_storico(sistema):
++    persona = sistema.persona()
++    _, copie = sistema.con_copie(3, nome="Tablet")
++    vecchio, recente = sistema.presta(persona, copie[0]), sistema.presta(persona, copie[1])
++    sistema.presta(persona, copie[2])
++    sistema.giorno("2027-01-10")  # scadenza 07/01: 3 giorni di ritardo
++    sistema.rendi(vecchio["id"])
++    sistema.giorno("2027-01-11")
++    sistema.rendi(recente["id"], "DANNEGGIATA")
++    scheda = sistema.get(f"/api/persone/{persona}")
++    assert scheda["idoneita"] == {"idonea": False, "motivi": [
++        {"motivo": "PRESTITO_SCADUTO"}, {"motivo": "BLOCCATA", "fino_al": "2027-01-15"}]}
++    attivo = scheda["prestiti_attivi"][0]
++    assert (attivo["attrezzatura"], attivo["scaduto"], attivo["giorni_ritardo"]) == ("Tablet", True, 4)
++    storico = sistema.get(f"/api/persone/{persona}/prestiti")
++    assert storico["total"] == 2
++    assert [(i["id"], i["giorni_ritardo"], i["esito"]) for i in storico["items"]] == [
++        (recente["id"], 4, "DANNEGGIATA"), (vecchio["id"], 3, "REGOLARE")]
++
++
++def test_disattivazione_annulla_prenotazioni_e_passa_la_copia(sistema):
++    att, (c,) = sistema.con_copie(1)
++    holder, primo, secondo = sistema.persona(), sistema.persona(), sistema.persona()
++    prestito = sistema.presta(holder, c)
++    sistema.errore("POST", f"/api/persone/{holder}/disattiva", 409, "PERSONA_CON_PRESTITI_ATTIVI")
++    pren = sistema.prenota(primo, att)["id"]
++    sistema.prenota(secondo, att)
++    sistema.rendi(prestito["id"])
++    sistema.giorno("2026-12-25")
++    assert sistema.post(f"/api/persone/{primo}/disattiva") == {"id": primo, "attiva": False, "prenotazioni_annullate": [pren]}
++    riserva = sistema.get("/api/riserve")["items"][0]
++    assert (riserva["persona"]["id"], riserva["data_assegnazione"], riserva["ultimo_giorno"]) == (secondo, "2026-12-25", "2026-12-27")
++    sistema.errore("POST", f"/api/persone/{primo}/disattiva", 409, "PERSONA_GIA_DISATTIVATA")
++    assert sistema.post(f"/api/persone/{primo}/riattiva") == {"id": primo, "attiva": True}
++    sistema.errore("POST", f"/api/persone/{primo}/riattiva", 409, "PERSONA_GIA_ATTIVA")
++    assert sistema.get(f"/api/persone/{primo}")["prenotazioni_aperte"] == []
++    sistema.errore("DELETE", f"/api/persone/{primo}", 409, "PERSONA_NON_ELIMINABILE")
++    sistema.errore("DELETE", f"/api/persone/{holder}", 409, "PERSONA_NON_ELIMINABILE")
++    nuova = sistema.persona()
++    sistema.delete(f"/api/persone/{nuova}")
++    assert sistema.sql("select count(*) from persona where id=?", nuova) == [(0,)]
+diff --git a/e2e/test_prenotazioni.py b/e2e/test_prenotazioni.py
+new file mode 100644
+index 0000000..d051e8f
+--- /dev/null
++++ b/e2e/test_prenotazioni.py
+@@ -0,0 +1,172 @@
++"""RF-011, RF-012, BR-16..BR-23, §4.4, §4.5."""
++
++
++def occupata(sistema, copie=1):
++    """Attrezzatura con tutte le copie in prestito."""
++    att, ids = sistema.con_copie(copie)
++    return att, ids, [sistema.presta(sistema.persona(), c)["id"] for c in ids]
++
++
++def test_creazione_errori_e_posizioni(sistema):
++    att, (c,) = sistema.con_copie(1)
++    holder, altro, spento = sistema.persona(), sistema.persona(), sistema.persona()
++    url = "/api/prenotazioni"
++    body = lambda p, a=att: {"persona_id": p, "attrezzatura_id": a}
++    sistema.errore("POST", url, 404, "PERSONA_NON_TROVATA", json=body(999))
++    sistema.errore("POST", url, 404, "ATTREZZATURA_NON_TROVATA", json=body(altro, 999))
++    sistema.errore("POST", url, 409, "NESSUNA_COPIA_IN_SERVIZIO", json=body(altro, sistema.attrezzatura()))
++    sistema.errore("POST", url, 409, "COPIE_DISPONIBILI", json=body(altro))
++    sistema.post(f"/api/persone/{spento}/disattiva")
++    sistema.errore("POST", url, 409, "PERSONA_DISATTIVATA", json=body(spento))
++    sistema.presta(holder, c)
++    sistema.errore("POST", url, 409, "PRESTITO_GIA_ATTIVO", json=body(holder))
++    prima = sistema.prenota(altro, att)
++    assert prima == {"id": prima["id"], "persona_id": altro, "attrezzatura_id": att, "stato": "IN_ATTESA",
++                     "posizione": 1, "creata_il": "2026-12-24T12:00:00+01:00"}
++    sistema.errore("POST", url, 409, "PRENOTAZIONE_GIA_APERTA", json=body(altro))
++    assert sistema.prenota(sistema.persona(), att)["posizione"] == 2
++    assert [v["posizione"] for v in sistema.get(f"/api/attrezzature/{att}")["coda"]] == [1, 2]
++    sistema.errore("POST", f"{url}/999/annulla", 404, "PRENOTAZIONE_NON_TROVATA")
++
++
++def test_restituzione_riserva_al_primo_e_ritiro_ultimo_giorno(sistema):
++    sistema.giorno("2027-03-10")
++    att, (c,), (p,) = occupata(sistema)
++    primo, secondo = sistema.persona(), sistema.persona()
++    pren = sistema.prenota(primo, att)["id"]
++    sistema.avanza(seconds=1)
++    sistema.prenota(secondo, att)
++    r = sistema.rendi(p)
++    assert r["copia"]["stato"] == "RISERVATA"
++    assert r["riserva"] == {"prenotazione_id": pren, "persona_id": primo, "ultimo_giorno": "2027-03-12"}
++    sistema.giorno("2027-03-12")
++    e = sistema.errore("POST", "/api/prestiti", 409, "COPIA_NON_DISPONIBILE", json={"persona_id": secondo, "copia_id": c})
++    assert e["details"] == [{"motivo": "RISERVATA_AD_ALTRI"}]
++    assert sistema.presta(primo, c)["prenotazione_evasa_id"] == pren
++    assert sistema.sql("select stato, data_chiusura from prenotazione where id=?", pren) == [("EVASA", "2027-03-12")]
++    assert sistema.sql("select stato from riserva") == [("EVASA",)]
++
++
++def test_scadenza_riserva_passa_al_successivo(sistema):
++    sistema.giorno("2027-03-10")
++    att, (c,), (p,) = occupata(sistema)
++    primo, secondo = sistema.persona(), sistema.persona()
++    pren = sistema.prenota(primo, att)["id"]
++    sistema.avanza(seconds=1)
++    sistema.prenota(secondo, att)
++    sistema.rendi(p)
++    sistema.giorno("2027-03-13")
++    riserva = sistema.get("/api/riserve")["items"][0]
++    assert (riserva["persona"]["id"], riserva["data_assegnazione"], riserva["ultimo_giorno"]) == (secondo, "2027-03-13", "2027-03-15")
++    assert sistema.sql("select stato from prenotazione where id=?", pren) == [("SCADUTA",)]
++    sistema.errore("POST", f"/api/prenotazioni/{pren}/annulla", 409, "PRENOTAZIONE_NON_APERTA")
++
++
++def test_date_teoriche_dopo_lunga_inattivita(sistema):
++    """Esempio di §4.5: P1 10-12, P2 13-15, P3 16-18, il 20 copia disponibile."""
++    sistema.giorno("2027-03-10")
++    att, (c,), (p,) = occupata(sistema)
++    for _ in range(3):
++        sistema.prenota(sistema.persona(), att)
++        sistema.avanza(seconds=1)
++    sistema.rendi(p)
++    sistema.giorno("2027-03-20")
++    assert sistema.stati_copie(att) == {c: "DISPONIBILE"}
++    attese = [("2027-03-10", "2027-03-12"), ("2027-03-13", "2027-03-15"), ("2027-03-16", "2027-03-18")]
++    query = "select data_assegnazione, ultimo_giorno from riserva where stato='SCADUTA' order by id"
++    assert sistema.sql(query) == attese
++    sistema.get("/api/riserve")  # idempotente
++    assert sistema.sql(query) == attese
++    assert sistema.sql("select data_chiusura from prenotazione order by id") == [("2027-03-13",), ("2027-03-16",), ("2027-03-19",)]
++
++
++def test_allineamento_confermato_anche_se_l_operazione_e_rifiutata(sistema):
++    att, _, (p,) = occupata(sistema)
++    pren = sistema.prenota(sistema.persona(), att)["id"]
++    sistema.rendi(p)
++    sistema.giorno("2026-12-30")
++    sistema.errore("GET", "/api/persone/999", 404, "PERSONA_NON_TROVATA")
++    assert sistema.sql("select stato from prenotazione where id=?", pren) == [("SCADUTA",)]
++
++
++def test_annullamento_libera_la_copia(sistema):
++    att, (c,), (p,) = occupata(sistema)
++    primo, secondo = sistema.persona(), sistema.persona()
++    a = sistema.prenota(primo, att)["id"]
++    sistema.avanza(seconds=1)
++    b = sistema.prenota(secondo, att)["id"]
++    sistema.rendi(p)
++    sistema.giorno("2026-12-25")
++    assert sistema.post(f"/api/prenotazioni/{a}/annulla") == {"id": a, "stato": "ANNULLATA", "riserva_successiva": {
++        "prenotazione_id": b, "persona_id": secondo, "copia_id": c, "ultimo_giorno": "2026-12-27"}}
++    sistema.errore("POST", f"/api/prenotazioni/{a}/annulla", 409, "PRENOTAZIONE_NON_APERTA")
++    assert sistema.post(f"/api/prenotazioni/{b}/annulla")["riserva_successiva"] is None
++    assert sistema.stati_copie(att) == {c: "DISPONIBILE"}
++
++
++def test_ritiro_copia_riservata_torna_in_attesa_con_la_stessa_posizione(sistema):
++    att, (c,), (p,) = occupata(sistema)
++    primo, secondo = sistema.persona(), sistema.persona()
++    a = sistema.prenota(primo, att)["id"]
++    sistema.avanza(seconds=1)
++    sistema.prenota(secondo, att)
++    sistema.rendi(p)
++    r = sistema.post(f"/api/copie/{c}/fuori-servizio")
++    assert r["effetto_prenotazione"] == {"prenotazione_id": a, "esito": "TORNATA_IN_ATTESA", "nuova_copia_id": None}
++    assert sistema.get(f"/api/attrezzature/{att}")["coda"][0]["prenotazione_id"] == a
++    sistema.giorno("2027-01-05")  # le prenotazioni restano aperte senza copie (PA-03)
++    r = sistema.post(f"/api/copie/{c}/riattiva")
++    assert r["riserva"] == {"prenotazione_id": a, "persona_id": primo, "ultimo_giorno": "2027-01-07"}
++
++
++def test_ritiro_copia_riservata_riassegna_con_le_stesse_date(sistema):
++    att, (c1, c2), (p1, _) = occupata(sistema, 2)
++    primo = sistema.persona()
++    a = sistema.prenota(primo, att)["id"]
++    sistema.rendi(p1)
++    sistema.giorno("2026-12-25")
++    c3 = sistema.copia(att)  # nessuno in attesa: disponibile
++    r = sistema.post(f"/api/copie/{c1}/fuori-servizio")
++    assert r["effetto_prenotazione"] == {"prenotazione_id": a, "esito": "RIASSEGNATA", "nuova_copia_id": c3}
++    riserva = sistema.get("/api/riserve")["items"][0]
++    assert (riserva["copia"]["id"], riserva["data_assegnazione"], riserva["ultimo_giorno"]) == (c3, "2026-12-24", "2026-12-26")
++
++
++def test_prestito_di_altra_copia_evade_e_libera_la_riservata(sistema):
++    att, (c,), (p,) = occupata(sistema)
++    primo = sistema.persona()
++    a = sistema.prenota(primo, att)["id"]
++    sistema.rendi(p)
++    altra = sistema.copia(att)
++    assert sistema.presta(primo, altra)["prenotazione_evasa_id"] == a
++    assert sistema.stati_copie(att) == {c: "DISPONIBILE", altra: "IN_PRESTITO"}
++    assert sistema.sql("select stato from riserva") == [("SOSTITUITA",)]
++
++
++def test_riserve_ordinate_per_ultimo_giorno(sistema):
++    att1, _, (p1,) = occupata(sistema)
++    att2, _, (p2,) = occupata(sistema)
++    prima = sistema.prenota(sistema.persona(), att1)["id"]
++    seconda = sistema.prenota(sistema.persona(), att2)["id"]
++    sistema.rendi(p2)
++    sistema.giorno("2026-12-25")
++    sistema.rendi(p1)
++    voci = sistema.get("/api/riserve")
++    assert [(v["prenotazione_id"], v["ultimo_giorno"]) for v in voci["items"]] == [
++        (seconda, "2026-12-26"), (prima, "2026-12-27")]
++    assert voci["total"] == 2
++
++
++def test_nuova_copia_riservata_anche_a_persona_non_idonea(sistema):
++    att, _, _ = occupata(sistema)
++    persona = sistema.persona()
++    _, altre = sistema.con_copie(3)
++    for c in altre:
++        sistema.presta(persona, c)
++    pren = sistema.prenota(persona, att)["id"]  # il limite non impedisce di prenotare
++    nuova = sistema.post(f"/api/attrezzature/{att}/copie", {"codice_inventario": "NEW"}, 201)
++    assert nuova["stato"] == "RISERVATA" and nuova["riserva"]["prenotazione_id"] == pren
++    e = sistema.errore("POST", "/api/prestiti", 409, "PERSONA_NON_IDONEA", json={"persona_id": persona, "copia_id": nuova["id"]})
++    assert e["details"] == [{"motivo": "LIMITE_RAGGIUNTO"}]
++    scheda = sistema.get(f"/api/persone/{persona}")["prenotazioni_aperte"][0]
++    assert (scheda["stato"], scheda["posizione"], scheda["ultimo_giorno"]) == ("RISERVATA", None, "2026-12-26")
+diff --git a/e2e/test_prestiti.py b/e2e/test_prestiti.py
+new file mode 100644
+index 0000000..87609b9
+--- /dev/null
++++ b/e2e/test_prestiti.py
+@@ -0,0 +1,173 @@
++"""RF-008..RF-010, RF-013, RF-014, BR-05, BR-10..BR-15, casi limite §5.3."""
++
++import pytest
++
++
++@pytest.mark.parametrize("inizio,scadenza", [("2026-12-24", "2027-01-07"), ("2028-02-20", "2028-03-05")])
++def test_date_del_prestito(sistema, inizio, scadenza):
++    sistema.giorno(inizio)
++    _, (c,) = sistema.con_copie(1)
++    persona = sistema.persona()
++    p = sistema.presta(persona, c)
++    assert p == {"id": p["id"], "persona_id": persona, "copia_id": c, "data_inizio": inizio,
++                 "scadenza": scadenza, "rinnovato": False, "prenotazione_evasa_id": None}
++    assert sistema.sql("select data_inizio, scadenza, data_restituzione from prestito") == [(inizio, scadenza, None)]
++
++
++def test_errori_di_registrazione(sistema):
++    _, (c,) = sistema.con_copie(1)
++    persona = sistema.persona()
++    sistema.errore("POST", "/api/prestiti", 404, "PERSONA_NON_TROVATA", json={"persona_id": 99, "copia_id": c})
++    sistema.errore("POST", "/api/prestiti", 404, "COPIA_NON_TROVATA", json={"persona_id": persona, "copia_id": 99})
++    for dati in ({}, {"persona_id": 0, "copia_id": c}, {"persona_id": "1", "copia_id": c},
++                 {"persona_id": persona, "copia_id": c, "scadenza": "2030-01-01"},
++                 {"persona_id": persona, "copia_id": c, "data_inizio": "2020-01-01"}):
++        sistema.errore("POST", "/api/prestiti", 422, "VALIDAZIONE", json=dati)
++    sistema.post(f"/api/copie/{c}/fuori-servizio")
++    e = sistema.errore("POST", "/api/prestiti", 409, "COPIA_NON_DISPONIBILE", json={"persona_id": persona, "copia_id": c})
++    assert e["details"] == [{"motivo": "FUORI_SERVIZIO"}]
++    sistema.post(f"/api/copie/{c}/riattiva")
++    sistema.presta(persona, c)
++    e = sistema.errore("POST", "/api/prestiti", 409, "COPIA_NON_DISPONIBILE", json={"persona_id": sistema.persona(), "copia_id": c})
++    assert e["details"] == [{"motivo": "IN_PRESTITO"}]
++
++
++def test_limite_tre_e_tutti_i_motivi(sistema):
++    persona = sistema.persona()
++    _, copie = sistema.con_copie(5)
++    primo = sistema.presta(persona, copie[0])
++    for c in copie[1:3]:
++        sistema.presta(persona, c)
++    corpo = {"persona_id": persona, "copia_id": copie[3]}
++    e = sistema.errore("POST", "/api/prestiti", 409, "PERSONA_NON_IDONEA", json=corpo)
++    assert e["details"] == [{"motivo": "LIMITE_RAGGIUNTO"}]
++    sistema.giorno("2027-01-09")
++    sistema.rendi(primo["id"])
++    e = sistema.errore("POST", "/api/prestiti", 409, "PERSONA_NON_IDONEA", json=corpo)
++    assert [d["motivo"] for d in e["details"]] == ["PRESTITO_SCADUTO", "BLOCCATA"]
++
++
++def test_persona_disattivata_non_riceve_prestiti(sistema):
++    persona = sistema.persona()
++    _, (a, b) = sistema.con_copie(2)
++    prestito = sistema.presta(persona, a)    # scadenza 07/01
++    sistema.giorno("2027-01-09")
++    sistema.rendi(prestito["id"])            # blocco fino all'11/01
++    sistema.post(f"/api/persone/{persona}/disattiva")
++    richiesta = {"persona_id": persona, "copia_id": b}
++    e = sistema.errore("POST", "/api/prestiti", 409, "PERSONA_NON_IDONEA", json=richiesta)
++    assert e["details"] == [{"motivo": "DISATTIVATA"}, {"motivo": "BLOCCATA", "fino_al": "2027-01-11"}]
++    sistema.post(f"/api/persone/{persona}/riattiva")  # la riattivazione non toglie il blocco
++    e = sistema.errore("POST", "/api/prestiti", 409, "PERSONA_NON_IDONEA", json=richiesta)
++    assert e["details"] == [{"motivo": "BLOCCATA", "fino_al": "2027-01-11"}]
++
++
++def test_rinnovo_nel_giorno_di_scadenza_e_dopo(sistema):
++    sistema.giorno("2027-02-24")
++    _, (a, b) = sistema.con_copie(2)
++    persona = sistema.persona()
++    p1, p2 = sistema.presta(persona, a), sistema.presta(persona, b)  # scadenza 10/03
++    sistema.giorno("2027-03-10")
++    assert sistema.post(f"/api/prestiti/{p1['id']}/rinnovo") == {
++        "id": p1["id"], "scadenza_precedente": "2027-03-10", "scadenza": "2027-03-17", "rinnovato": True}
++    sistema.errore("POST", f"/api/prestiti/{p1['id']}/rinnovo", 409, "GIA_RINNOVATO")
++    sistema.giorno("2027-03-11")
++    sistema.errore("POST", f"/api/prestiti/{p2['id']}/rinnovo", 409, "PRESTITO_SCADUTO")
++    sistema.rendi(p2["id"])
++    sistema.errore("POST", f"/api/prestiti/{p2['id']}/rinnovo", 409, "PRESTITO_NON_ATTIVO")
++    sistema.errore("POST", "/api/prestiti/999/rinnovo", 404, "PRESTITO_NON_TROVATO")
++    assert sistema.sql("select scadenza, rinnovato from prestito order by id") == [("2027-03-17", 1), ("2027-03-10", 0)]
++
++
++def test_rinnovo_bloccato_da_prenotazione_ma_non_da_idoneita(sistema):
++    att, (a,) = sistema.con_copie(1)
++    _, (b,) = sistema.con_copie(1)
++    persona = sistema.persona()
++    pa, pb = sistema.presta(persona, a), sistema.presta(persona, b)
++    pren = sistema.prenota(sistema.persona(), att)["id"]
++    sistema.errore("POST", f"/api/prestiti/{pa['id']}/rinnovo", 409, "PRENOTAZIONI_APERTE")
++    voci = {v["id"]: v for v in sistema.get("/api/prestiti")["items"]}
++    assert (voci[pa["id"]]["rinnovabile"], voci[pa["id"]]["motivo_non_rinnovabile"]) == (False, "PRENOTAZIONI_APERTE")
++    assert (voci[pb["id"]]["rinnovabile"], voci[pb["id"]]["motivo_non_rinnovabile"]) == (True, None)
++    sistema.post(f"/api/prenotazioni/{pren}/annulla")
++    _, (c,) = sistema.con_copie(1)
++    sistema.presta(persona, c)
++    assert sistema.get(f"/api/persone/{persona}")["idoneita"] == {
++        "idonea": False, "motivi": [{"motivo": "LIMITE_RAGGIUNTO"}]}
++    assert sistema.post(f"/api/prestiti/{pa['id']}/rinnovo")["rinnovato"] is True
++
++
++@pytest.mark.parametrize("resa,ritardo,blocco", [("2027-03-10", 0, None), ("2027-03-13", 3, "2027-03-16")])
++def test_restituzione_e_blocco(sistema, resa, ritardo, blocco):
++    sistema.giorno("2027-02-24")
++    _, (a, b) = sistema.con_copie(2)
++    persona = sistema.persona()
++    p = sistema.presta(persona, a)
++    sistema.giorno(resa)
++    r = sistema.rendi(p["id"])
++    assert r == {"id": p["id"], "data_restituzione": resa, "esito": "REGOLARE", "giorni_ritardo": ritardo,
++                 "bloccata_fino_al": blocco, "copia": {"id": a, "stato": "DISPONIBILE"}, "riserva": None}
++    sistema.errore("POST", f"/api/prestiti/{p['id']}/restituzione", 409, "PRESTITO_NON_ATTIVO")
++    if blocco:
++        sistema.giorno("2027-03-16")
++        e = sistema.errore("POST", "/api/prestiti", 409, "PERSONA_NON_IDONEA", json={"persona_id": persona, "copia_id": b})
++        assert e["details"] == [{"motivo": "BLOCCATA", "fino_al": blocco}]
++        sistema.giorno("2027-03-17")
++    sistema.presta(persona, b)
++
++
++def test_blocchi_non_si_sommano(sistema):
++    persona = sistema.persona()
++    _, (a, b) = sistema.con_copie(2)
++    p1 = sistema.presta(persona, a)          # scadenza 07/01
++    sistema.giorno("2026-12-30")
++    p2 = sistema.presta(persona, b)          # scadenza 13/01
++    sistema.giorno("2027-01-17")             # p1: 10 giorni -> 27/01
++    assert sistema.rendi(p1["id"])["bloccata_fino_al"] == "2027-01-27"
++    r = sistema.rendi(p2["id"])              # p2: 4 giorni -> 21/01
++    assert r["giorni_ritardo"] == 4 and r["bloccata_fino_al"] == "2027-01-27"
++
++
++@pytest.mark.parametrize("esito", ["SMARRITA", "DANNEGGIATA"])
++def test_smarrita_o_danneggiata(sistema, esito):
++    att, (c,) = sistema.con_copie(1)
++    holder, attesa = sistema.persona(), sistema.persona()
++    p = sistema.presta(holder, c)
++    sistema.prenota(attesa, att)
++    r = sistema.rendi(p["id"], esito)
++    assert r["copia"]["stato"] == "FUORI_SERVIZIO" and r["riserva"] is None
++    assert sistema.sql("select motivo_fine from periodo_servizio") == [(esito,)]
++    assert sistema.sql("select esito from prestito") == [(esito,)]
++    assert sistema.post(f"/api/copie/{c}/riattiva")["riserva"]["persona_id"] == attesa
++
++
++def test_restituzione_richieste_non_valide(sistema):
++    _, (c,) = sistema.con_copie(1)
++    p = sistema.presta(sistema.persona(), c)
++    url = f"/api/prestiti/{p['id']}/restituzione"
++    for dati in ({"esito": "ALTRO"}, {"data_restituzione": "2020-01-01"}):
++        sistema.errore("POST", url, 422, "VALIDAZIONE", json=dati)
++    sistema.errore("POST", url, 422, "VALIDAZIONE", content=b'{"esito":"SMARRITA"}')
++    sistema.errore("POST", "/api/prestiti/999/restituzione", 404, "PRESTITO_NON_TROVATO")
++    assert sistema.sql("select data_restituzione from prestito") == [(None,)]
++
++
++def test_elenchi_attivi_e_scaduti(sistema):
++    _, copie = sistema.con_copie(4, nome="Fotocamera")
++    zeta, alfa, verdi = sistema.persona("Z", "Zeta"), sistema.persona("A", "alfa"), sistema.persona("Anna", "Verdi")
++    p1 = sistema.presta(zeta, copie[0])
++    p2 = sistema.presta(alfa, copie[1])
++    sistema.giorno("2026-12-26")
++    p3 = sistema.presta(verdi, copie[2])
++    sistema.giorno("2027-01-07")
++    assert sistema.get("/api/prestiti/scaduti")["total"] == 0  # il giorno di scadenza non è scaduto
++    sistema.giorno("2027-01-10")
++    p4 = sistema.presta(sistema.persona("N", "Nuovo"), copie[3])
++    scaduti = sistema.get("/api/prestiti/scaduti")["items"]
++    assert [(s["id"], s["giorni_ritardo"]) for s in scaduti] == [(p2["id"], 3), (p1["id"], 3), (p3["id"], 1)]
++    assert set(scaduti[0]["persona"]) == {"id", "nome", "cognome", "email"}
++    ids = lambda **q: [i["id"] for i in sistema.get("/api/prestiti", params=q)["items"]]
++    assert ids() == [p1["id"], p2["id"], p3["id"], p4["id"]]
++    assert ids(q="anna verdi") == [p3["id"]] and len(ids(q="fotocam")) == 4
++    codice = sistema.get("/api/prestiti", params={"q": "verdi"})["items"][0]["codice_inventario"]
++    assert ids(q=codice.lower()) == [p3["id"]]
+diff --git a/e2e/test_report.py b/e2e/test_report.py
+new file mode 100644
+index 0000000..46c7903
+--- /dev/null
++++ b/e2e/test_report.py
+@@ -0,0 +1,58 @@
++"""RF-015, BR-40..BR-45."""
++
++
++def report(sistema, dal, al):
++    return sistema.get("/api/report/utilizzo", params={"dal": dal, "al": al})
++
++
++def test_esempio_della_specifica(sistema):
++    sistema.giorno("2026-12-01")
++    att, (c,) = sistema.con_copie(1, codice="X")
++    persona = sistema.persona()
++    p = sistema.presta(persona, c)
++    sistema.giorno("2026-12-05")
++    sistema.rendi(p["id"])
++    p = sistema.presta(persona, c)
++    sistema.giorno("2026-12-08")
++    sistema.rendi(p["id"])
++    sistema.giorno("2026-12-24")
++    assert report(sistema, "2026-12-01", "2026-12-24") == {"dal": "2026-12-01", "al": "2026-12-24", "righe": [
++        {"attrezzatura_id": att, "codice": "X", "nome": "Proiettore", "prestiti_iniziati": 2,
++         "giorni_copia_prestito": 8, "giorni_copia_servizio": 24, "tasso_utilizzo": 33.3}]}
++
++
++def test_arrotondamento_ordine_esclusioni_e_ritiro(sistema):
++    sistema.giorno("2026-12-01")
++    _, (a,) = sistema.con_copie(1, codice="B")
++    sistema.con_copie(1, codice="Z-fermo")
++    sistema.con_copie(1, codice="A-fermo")
++    _, (r,) = sistema.con_copie(1, codice="R")
++    sistema.attrezzatura("SENZA-COPIE")
++    p = sistema.presta(sistema.persona(), a)
++    sistema.rendi(p["id"])
++    sistema.giorno("2026-12-03")
++    sistema.post(f"/api/copie/{r}/fuori-servizio")
++    sistema.giorno("2026-12-24")
++    righe = report(sistema, "2026-12-01", "2026-12-16")["righe"]
++    assert [(x["codice"], x["tasso_utilizzo"], x["giorni_copia_servizio"]) for x in righe] == [
++        ("B", 6.3, 16), ("A-fermo", 0.0, 16), ("R", 0.0, 3), ("Z-fermo", 0.0, 16)]
++    assert report(sistema, "2026-11-01", "2026-11-30")["righe"] == []
++
++
++def test_prestito_attivo_conta_fino_a_oggi_e_copia_eliminata_esce(sistema):
++    att, (a,) = sistema.con_copie(1)
++    extra = sistema.copia(att)
++    sistema.presta(sistema.persona(), a)
++    sistema.giorno("2026-12-26")
++    riga = report(sistema, "2026-12-26", "2026-12-26")["righe"][0]
++    assert (riga["prestiti_iniziati"], riga["giorni_copia_prestito"], riga["giorni_copia_servizio"]) == (0, 1, 2)
++    sistema.delete(f"/api/copie/{extra}")
++    assert report(sistema, "2026-12-24", "2026-12-26")["righe"][0]["tasso_utilizzo"] == 100.0
++
++
++def test_intervalli_non_validi(sistema):
++    for dal, al in [("2026-12-02", "2026-12-01"), ("2026-12-01", "2026-12-25")]:
++        sistema.errore("GET", f"/api/report/utilizzo?dal={dal}&al={al}", 422, "INTERVALLO_NON_VALIDO")
++    for query in ("", "dal=2026-12-01", "dal=2026-13-01&al=2026-12-01", "dal=0&al=2026-12-01",
++                  "dal=2026-12-01T00:00:00&al=2026-12-02"):
++        sistema.errore("GET", f"/api/report/utilizzo?{query}", 422, "VALIDAZIONE")
+diff --git a/e2e/test_robustezza.py b/e2e/test_robustezza.py
+new file mode 100644
+index 0000000..01b37ba
+--- /dev/null
++++ b/e2e/test_robustezza.py
+@@ -0,0 +1,90 @@
++"""BR-50, BR-52, §1.3 (transazioni) e errori comuni di §2.1."""
++
++import sqlite3
++import time
++from collections import Counter
++from concurrent.futures import ThreadPoolExecutor
++from threading import Barrier
++
++import httpx
++
++
++def in_parallelo(sistema, richieste):
++    """Invia insieme le richieste con la stessa sessione."""
++    barriera = Barrier(len(richieste))
++    limiti = httpx.Limits(max_connections=len(richieste))
++    with sistema.nuovo_client(cookies=sistema.client.cookies, limits=limiti,
++                              headers={"X-CSRF-Token": sistema.client.headers["X-CSRF-Token"]}) as client:
++        def invia(richiesta):
++            metodo, percorso, dati = richiesta
++            barriera.wait()
++            return client.request(metodo, percorso, json=dati)
++
++        with ThreadPoolExecutor(len(richieste)) as pool:
++            return list(pool.map(invia, richieste))
++
++
++def test_stessa_copia_in_concorrenza(sistema):
++    _, (c,) = sistema.con_copie(1)
++    richieste = [("POST", "/api/prestiti", {"persona_id": sistema.persona(), "copia_id": c}) for _ in range(8)]
++    assert Counter(r.status_code for r in in_parallelo(sistema, richieste)) == {201: 1, 409: 7}
++    assert sistema.sql("select count(*) from prestito") == [(1,)]
++
++
++def test_terzo_prestito_e_rinnovo_in_concorrenza(sistema):
++    persona = sistema.persona()
++    _, copie = sistema.con_copie(6)
++    prestito = sistema.presta(persona, copie[0])
++    sistema.presta(persona, copie[1])
++    richieste = [("POST", "/api/prestiti", {"persona_id": persona, "copia_id": c}) for c in copie[2:]]
++    assert Counter(r.status_code for r in in_parallelo(sistema, richieste)) == {201: 1, 409: 3}
++    richieste = [("POST", f"/api/prestiti/{prestito['id']}/rinnovo", None)] * 6
++    assert Counter(r.status_code for r in in_parallelo(sistema, richieste)) == {200: 1, 409: 5}
++
++
++def test_molte_letture_contemporanee_non_danno_database_occupato(sistema):
++    """503 è previsto solo se il lock non si ottiene in 5 s; qui ogni lettura dura millisecondi."""
++    risposte = in_parallelo(sistema, [("GET", "/api/attrezzature", None)] * 80)
++    assert Counter(r.status_code for r in risposte) == {200: 80}
++
++
++def test_database_bloccato_da_altri_risponde_503(sistema):
++    blocco = sqlite3.connect(sistema.db, isolation_level=None)
++    blocco.execute("BEGIN IMMEDIATE")
++    try:
++        inizio = time.monotonic()
++        sistema.errore("GET", "/api/persone", 503, "DATABASE_OCCUPATO")
++        assert 4 <= time.monotonic() - inizio < 10
++    finally:
++        blocco.execute("ROLLBACK")
++        blocco.close()
++    sistema.get("/api/persone")
++
++
++def test_errore_inatteso_500_senza_dettagli(sistema):
++    guasto = sqlite3.connect(sistema.db)
++    guasto.execute("ALTER TABLE persona RENAME TO persona_guasta")
++    guasto.close()
++    errore = sistema.errore("GET", "/api/persone", 500, "ERRORE_INTERNO")
++    assert set(errore) == {"code", "message"} and "persona" not in errore["message"].lower()
++
++
++def test_input_anomali_non_causano_500(sistema):
++    for corpo in (b"{", b"[]", b"\xff\xfe", b'{"nome":"\\ud800","cognome":"a","email":"a@b.it"}',
++                  b'{"\\ud800":1}', b"[" * 100000):
++        r = sistema.client.post("/api/persone", content=corpo, headers={"Content-Type": "application/json"})
++        assert r.status_code == 422, (corpo[:30], r.text[:200])
++    for percorso in ("/api/persone/99999999999999999999", "/api/persone/-1", "/api/persone/abc"):
++        sistema.errore("GET", percorso, 422, "VALIDAZIONE")
++
++
++def test_tempi_con_cinquemila_copie(sistema):
++    """BR-52: consultazioni entro 1 s e report di 365 giorni entro 3 s."""
++    righe = "".join(f"A{i % 100},Nome {i % 100},,I{i}\n" for i in range(5000))
++    sistema.importa("codice_attrezzatura,nome,descrizione,codice_inventario\n" + righe)
++    for percorso, limite in [("/api/attrezzature?page_size=200", 1), ("/api/attrezzature/1", 1),
++                             ("/api/copie?stato=DISPONIBILE&page_size=200", 1),
++                             ("/api/report/utilizzo?dal=2025-12-25&al=2026-12-24", 3)]:
++        inizio = time.monotonic()
++        sistema.get(percorso)
++        assert time.monotonic() - inizio <= limite, percorso
+diff --git a/e2e/test_ui.py b/e2e/test_ui.py
+new file mode 100644
+index 0000000..1ece11e
+--- /dev/null
++++ b/e2e/test_ui.py
+@@ -0,0 +1,221 @@
++"""Flussi utente nel browser (§1.4, RF-001..015, BR-51)."""
++
++import re
++
++import pytest
++from conftest import PASSWORD, UTENTE
++from playwright.sync_api import Page, expect
++
++PAGINE = ["/", "/attrezzature", "/importa", "/persone", "/prestiti", "/scaduti", "/riserve", "/report"]
++
++
++@pytest.fixture
++def ui(sistema, page: Page):
++    errori = []
++    page.on("pageerror", lambda e: errori.append(str(e)))
++    page.set_default_timeout(8000)
++    accedi(page, sistema)
++    yield page
++    assert errori == [], errori
++
++
++def accedi(page, sistema):
++    page.goto(sistema.url + "/login")
++    page.get_by_label("Username").fill(UTENTE)
++    page.get_by_label("Password").fill(PASSWORD)
++    page.get_by_role("button", name="Entra").click()
++    expect(page.get_by_role("heading", name="Disponibilità")).to_be_visible()
++
++
++def conferma(page, nome):
++    page.get_by_role("dialog").get_by_role("button", name=nome, exact=True).click()
++
++
++def riga(page, testo):
++    return page.get_by_role("row").filter(has_text=testo)
++
++
++def test_login_errato_e_redirezione(sistema, page: Page):
++    page.goto(sistema.url + "/prestiti")
++    expect(page).to_have_url(sistema.url + "/login")
++    page.get_by_label("Username").fill(UTENTE)
++    page.get_by_label("Password").fill("sbagliata")
++    page.get_by_role("button", name="Entra").click()
++    expect(page.get_by_role("alert")).to_have_text("Username o password non validi")
++
++
++def test_tutte_le_pagine_hanno_logout(ui, sistema):
++    for percorso in PAGINE:
++        ui.goto(sistema.url + percorso)
++        expect(ui.get_by_role("button", name="Esci")).to_be_visible()
++    ui.get_by_role("button", name="Esci").click()
++    expect(ui).to_have_url(sistema.url + "/login")
++    ui.go_back()
++    expect(ui).to_have_url(sistema.url + "/login")
++
++
++def test_sessione_scaduta_riporta_al_login(ui, sistema):
++    ui.goto(sistema.url + "/attrezzature")
++    expect(ui.get_by_text("Nessun risultato.")).to_be_visible()
++    sistema.avanza(minutes=31)
++    ui.get_by_role("button", name="Cerca", exact=True).click()
++    expect(ui).to_have_url(sistema.url + "/login")
++
++
++def test_flusso_completo_prestito_prenotazione_restituzione_ritiro(ui, sistema):
++    # Catalogo e copia
++    ui.goto(sistema.url + "/attrezzature")
++    ui.get_by_label("Codice", exact=True).fill("PRJ-01")
++    ui.get_by_label("Nome", exact=True).fill("Proiettore")
++    ui.get_by_role("button", name="Crea").click()
++    ui.get_by_role("link", name="Proiettore").click()
++    ui.get_by_label("Codice inventario").fill("INV-1")
++    ui.get_by_role("button", name="Aggiungi copia").click()
++    expect(riga(ui, "INV-1")).to_contain_text("Disponibile")
++    attrezzatura_url = ui.url
++    # Persone
++    ui.goto(sistema.url + "/persone")
++    for nome, cognome in (("Anna", "Verdi"), ("Luca", "Neri")):
++        ui.get_by_label("Nome", exact=True).fill(nome)
++        ui.get_by_label("Cognome", exact=True).fill(cognome)
++        ui.get_by_label("Email", exact=True).fill(f"{nome}@example.org".lower())
++        ui.get_by_role("button", name="Crea persona").click()
++        expect(riga(ui, cognome)).to_be_visible()
++    # Prestito ad Anna
++    ui.goto(sistema.url + "/prestiti")
++    ui.get_by_role("searchbox", name="Cerca persona").fill("verdi")
++    ui.get_by_role("button", name="Cerca persona").click()
++    ui.get_by_role("radio", name=re.compile("Anna Verdi")).check()
++    ui.get_by_role("searchbox", name="Cerca copia").fill("INV-1")
++    ui.get_by_role("button", name="Cerca copia").click()
++    ui.get_by_role("radio", name=re.compile("INV-1")).check()
++    ui.get_by_role("button", name="Registra prestito").click()
++    expect(ui.get_by_text("Prestito registrato: scadenza 07/01/2027.")).to_be_visible()
++    # Prenotazione di Luca
++    ui.goto(attrezzatura_url)
++    ui.get_by_label("Nome, cognome o email").fill("neri")
++    ui.get_by_role("button", name="Cerca persona").click()
++    ui.get_by_role("button", name="Prenota", exact=True).click()
++    expect(ui.get_by_text("Luca Neri è in coda, in posizione 1.")).to_be_visible()
++    # Restituzione e riserva
++    ui.goto(sistema.url + "/prestiti")
++    expect(riga(ui, "Anna Verdi").get_by_role("button", name="Rinnova")).to_be_disabled()
++    riga(ui, "Anna Verdi").get_by_role("button", name="Restituisci").click()
++    conferma(ui, "Restituisci")
++    expect(ui.get_by_text("copia riservata a Luca Neri fino al 26/12/2026")).to_be_visible()
++    ui.goto(sistema.url + "/riserve")
++    expect(riga(ui, "Luca Neri")).to_contain_text("26/12/2026")
++    # Ritiro
++    ui.goto(sistema.url + "/prestiti")
++    ui.get_by_role("searchbox", name="Cerca persona").fill("neri")
++    ui.get_by_role("button", name="Cerca persona").click()
++    ui.get_by_role("radio", name=re.compile("Luca Neri")).check()
++    ui.get_by_role("radio", name=re.compile("riservata alla persona")).check()
++    ui.get_by_role("button", name="Registra prestito").click()
++    expect(ui.get_by_text("Prestito registrato")).to_be_visible()
++    assert sistema.sql("select stato from prenotazione") == [("EVASA",)]
++    # Rinnovo
++    riga(ui, "Luca Neri").get_by_role("button", name="Rinnova").click()
++    conferma(ui, "Rinnova")
++    expect(riga(ui, "Luca Neri")).to_contain_text("14/01/2027")
++
++
++def test_persona_non_idonea_e_scheda(ui, sistema):
++    persona = sistema.persona()
++    _, copie = sistema.con_copie(3)
++    for c in copie:
++        sistema.presta(persona, c)
++    ui.goto(f"{sistema.url}/persone/{persona}")
++    expect(ui.get_by_text("Limite di prestiti raggiunto")).to_be_visible()
++    ui.get_by_role("button", name="Disattiva").click()
++    conferma(ui, "Disattiva")
++    expect(ui.get_by_text("La persona ha prestiti attivi")).to_be_visible()
++
++
++def test_disponibilita_scaduti_report_e_fuori_servizio(ui, sistema):
++    att, (a, b) = sistema.con_copie(2, codice="CAM")
++    sistema.presta(sistema.persona("Sara", "Galli"), a)
++    sistema.giorno("2027-01-10")
++    accedi(ui, sistema)
++    expect(riga(ui, "CAM").get_by_role("cell")).to_have_text(["CAM", "Proiettore", "2", "1", "1", "0", "0"])
++    ui.goto(sistema.url + "/scaduti")
++    expect(riga(ui, "Galli")).to_contain_text("07/01/2027")
++    ui.goto(sistema.url + "/report")
++    ui.get_by_label("Dal").fill("2027-01-01")
++    ui.get_by_label("Al", exact=True).fill("2027-01-10")
++    ui.get_by_role("button", name="Mostra report").click()
++    expect(riga(ui, "CAM")).to_contain_text("50,0%")
++    ui.get_by_label("Al", exact=True).fill("2027-02-01")
++    ui.get_by_role("button", name="Mostra report").click()
++    expect(ui.get_by_role("alert")).to_contain_text("intervallo")
++    ui.goto(f"{sistema.url}/attrezzature/{att}")
++    ui.get_by_role("button", name="Fuori servizio").click()
++    expect(ui.get_by_text("In servizio: 1")).to_be_visible()
++
++
++def test_importazione_con_errori_e_riuscita(ui, sistema):
++    intestazione = "codice_attrezzatura,nome,descrizione,codice_inventario\n"
++    ui.goto(sistema.url + "/importa")
++    for contenuto, atteso in [(intestazione + "A,,,I1\n", "Riga 2, nome: Campo obbligatorio mancante"),
++                              (intestazione + "A,Tablet,,I1\n", "Importazione completata")]:
++        ui.get_by_label("File CSV").set_input_files(
++            {"name": "c.csv", "mimeType": "text/csv", "buffer": contenuto.encode()})
++        ui.get_by_role("button", name="Importa").click()
++        expect(ui.get_by_text(atteso)).to_be_visible()
++
++
++def test_dati_mostrati_come_testo(ui, sistema):
++    cattivo = "<img src=x onerror=window.violato=1>"
++    att, (c,) = sistema.con_copie(1, nome=cattivo)
++    persona = sistema.persona(cattivo, cattivo)
++    sistema.presta(persona, c)
++    for percorso in ["/", "/attrezzature", f"/attrezzature/{att}", "/persone", f"/persone/{persona}", "/prestiti"]:
++        ui.goto(sistema.url + percorso)
++        expect(ui.get_by_text(cattivo).first).to_be_visible()
++        assert ui.evaluate("window.violato") is None
++
++
++def test_dopo_un_409_la_pagina_ricarica_i_dati(ui, sistema):
++    att, (c,) = sistema.con_copie(1)
++    ui.goto(f"{sistema.url}/attrezzature/{att}")
++    expect(ui.get_by_role("button", name="Fuori servizio")).to_be_visible()
++    sistema.post(f"/api/copie/{c}/fuori-servizio")  # la pagina è ora superata
++    ui.get_by_role("button", name="Fuori servizio").click()
++    expect(ui.get_by_role("alert").filter(has_text="già fuori servizio")).to_be_visible()
++    expect(ui.get_by_role("button", name="Riattiva")).to_be_visible()
++
++
++def test_pulsante_disabilitato_durante_l_invio(ui, sistema):
++    """BR-51: con la richiesta in corso un secondo clic non invia nulla."""
++    att, _ = sistema.con_copie(1)
++    sospese = []
++    ui.route("**/fuori-servizio", lambda rotta: sospese.append(rotta))
++    ui.goto(f"{sistema.url}/attrezzature/{att}")
++    pulsante = ui.get_by_role("button", name="Fuori servizio")
++    with ui.expect_request("**/fuori-servizio"):
++        pulsante.click()
++    expect(pulsante).to_be_disabled()
++    pulsante.dispatch_event("click")
++    expect(pulsante).to_be_disabled()
++    assert len(sospese) == 1
++    sospese[0].continue_()
++    expect(ui.get_by_role("button", name="Riattiva")).to_be_enabled()
++
++
++def test_restituzione_smarrita_in_ritardo_e_annullamento(ui, sistema):
++    att, (c,) = sistema.con_copie(1)
++    sistema.presta(sistema.persona("Anna", "Verdi"), c)
++    sistema.prenota(sistema.persona("Luca", "Neri"), att)
++    sistema.giorno("2027-01-10")  # scadenza 07/01
++    accedi(ui, sistema)
++    ui.goto(sistema.url + "/prestiti")
++    riga(ui, "Anna Verdi").get_by_role("combobox").select_option("Smarrita")
++    riga(ui, "Anna Verdi").get_by_role("button", name="Restituisci").click()
++    conferma(ui, "Restituisci")
++    for testo in ("Ritardo: 3 giorni.", "Persona bloccata fino al 13/01/2027.", "La copia è fuori servizio."):
++        expect(ui.get_by_text(testo)).to_be_visible()
++    ui.goto(f"{sistema.url}/attrezzature/{att}")
++    riga(ui, "Luca Neri").get_by_role("button", name="Annulla prenotazione").click()
++    conferma(ui, "Annulla prenotazione")
++    expect(ui.get_by_text("Nessuna prenotazione in attesa.")).to_be_visible()
++    assert sistema.sql("select stato from prenotazione") == [("ANNULLATA",)]

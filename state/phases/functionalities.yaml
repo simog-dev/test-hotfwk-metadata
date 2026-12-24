@@ -1,10 +1,10 @@
-activity: agent
+activity: null
 attempt: 1
 branch: null
-completed_at: null
-note: ''
+completed_at: '2026-12-24T16:17:09.416225+00:00'
+note: 'output dichiarati non prodotti: spec.md'
 reviewed_at: null
 reviewer: null
 started_at: '2026-12-24T16:14:27.914822+00:00'
-status: running
+status: failed
 step: functionalities

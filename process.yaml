@@ -1,0 +1,146 @@
+title: Nuovo sistema (baseline)
+description: 'Test sistema gestionale prestiti aziendali'
+repos:
+  - name: gestionale-FE-BE
+    remote: https://github.com/simog-dev/test-hotfwk
+    base_branch: main
+    description: frontend e backend
+steps:
+  - name: brief
+    adapter:
+      type: human
+      config:
+    output: [brief.md]
+    review:
+      adapter:
+        type: human
+  - name: requirements
+    adapter:
+      type: agent
+      config:
+        engine: claude_code
+        args:
+          model: claude-sonnet-5-6
+          dangerously-skip-permissions: true
+    depends_on: [brief]
+    output: [requirements.md]
+    review:
+      adapter:
+        type: human
+  - name: functionalities
+    adapter:
+      type: agent
+      config:
+        engine: claude_code
+        args:
+          model: claude-sonnet-5-6
+    depends_on: [requirements]
+    output: [spec.md]
+    review:
+      adapter:
+        type: human
+  - name: wbs
+    adapter:
+      type: agent
+      config:
+        engine: claude_code
+        args:
+          model: claude-sonnet-5-6
+          permission-mode: acceptEdits
+    depends_on: [functionalities]
+    produces_tasks: true
+    review:
+      adapter:
+        type: human
+  - name: implementation
+    adapter:
+      type: agent
+      branch_prefix: feature
+      config:
+        engine: claude_code
+        args:
+          model: claude-sonnet-5-6
+          dangerously-skip-permissions: true
+    depends_on: [functionalities, wbs]
+    mode: per_task
+    tasks_from: wbs
+    review:
+      adapter:
+        type: agent
+        config:
+          engine: claude_code
+          args:
+            model: claude-opus-5-6
+            dangerously-skip-permissions: true
+  - name: e2e
+    adapter:
+      type: agent
+      branch_prefix: test
+      config:
+        engine: claude_code
+        args:
+          model: claude-sonnet-5-6
+          dangerously-skip-permissions: true
+    depends_on: [functionalities, implementation]
+    output: [e2e.md]
+    review:
+      adapter:
+        type: agent
+        config:
+          engine: claude_code
+          args:
+            model: claude-opus-5-6
+            dangerously-skip-permissions: true
+  - name: wbs_issues
+    adapter:
+      type: agent
+      config:
+        engine: claude_code
+        args:
+          model: claude-sonnet-5-6
+          permission-mode: acceptEdits
+    depends_on: [functionalities, e2e]
+    produces_tasks: true
+    review:
+      adapter:
+        type: human
+  - name: fix
+    adapter:
+      type: agent
+      branch_prefix: fix
+      config:
+        engine: claude_code
+        args:
+          model: claude-sonnet-5-6
+          dangerously-skip-permissions: true
+    depends_on: [functionalities, wbs_issues]
+    mode: per_task
+    tasks_from: wbs_issues
+    review:
+      adapter:
+        type: agent
+        config:
+          engine: claude_code
+          args:
+            model: claude-opus-5-6
+            dangerously-skip-permissions: true
+  - name: coverage
+    adapter:
+      type: agent
+      branch_prefix: feature
+      config:
+        engine: claude_code
+        args:
+          model: claude-sonnet-5-6
+          dangerously-skip-permissions: true
+    depends_on: [functionalities, fix]
+    output: [coverage.md]
+    review:
+      max_attempts: 3
+      adapter:
+        type: agent
+        config:
+          engine: claude_code
+          args:
+            model: claude-opus-5-6
+            dangerously-skip-permissions: true

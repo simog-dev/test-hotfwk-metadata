@@ -1,0 +1,29 @@
+id: task-002
+title: "Fix rotta /persone/{id} che accetta id non numerici"
+description: |
+  Problema da correggere:
+  Test falliti: e2e/test_accesso.py::test_pagina_persona_con_id_non_valido_e_404
+
+  Comportamento atteso: con sessione, `GET /persone/abc` risponde 404 (§2.10: una pagina
+  inesistente risponde 404), come già fa `GET /attrezzature/abc`.
+  Comportamento osservato: 200 con la scheda persona.
+
+  Causa probabile: in `app/main.py`, dizionario `_PAGINE`, la rotta è
+  `"/persone/{persona_id}"` senza il convertitore `:int`, usato invece per
+  `"/attrezzature/{attrezzatura_id:int}"`.
+
+  Punto da correggere:
+  - File/modulo: app/main.py
+  - Logica: sostituire la chiave con `"/persone/{persona_id:int}"`. Nessun'altra modifica:
+    un id numerico inesistente continua a servire la pagina (l'errore arriva dall'API),
+    come per le attrezzature.
+repos:
+  - gestionale-FE-BE
+depends_on: []
+priority: 2
+dod:
+  - "e2e/test_accesso.py::test_pagina_persona_con_id_non_valido_e_404 passa"
+  - "l'intera suite di test (pytest tests e ./e2e/run.sh) resta verde, a parte l'eventuale test e2e di task-001 se non ancora applicato"
+regression:
+  - "GET /persone/{id numerico} con sessione risponde 200 e la scheda si carica (tests/test_task_020.py)"
+  - "Senza sessione le pagine /persone/... rispondono 303 verso /login"

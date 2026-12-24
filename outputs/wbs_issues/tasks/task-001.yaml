@@ -1,0 +1,55 @@
+id: task-001
+title: "Fix esaurimento del thread pool con richieste contemporanee (503 DATABASE_OCCUPATO spurio)"
+description: |
+  Problema da correggere:
+  Test falliti: e2e/test_robustezza.py::test_molte_letture_contemporanee_non_danno_database_occupato
+
+  Comportamento atteso: 80 `GET /api/attrezzature` contemporanee rispondono tutte 200.
+  503 `DATABASE_OCCUPATO` è ammesso solo se il lock non si ottiene entro 5 s (§2.1);
+  con un solo scrittore alla volta le altre richieste attendono il turno (§1.3).
+  Comportamento osservato: 38 risposte 200 e 42 risposte 503 (identico in 3 ripetizioni),
+  anche se ogni richiesta isolata dura millisecondi.
+
+  Causa probabile: `_unita_di_lavoro` in `app/uow.py` è una dipendenza sincrona con
+  yield. L'apertura (`BEGIN IMMEDIATE`) occupa un thread del pool di AnyIO (40 thread)
+  mentre aspetta il lock. Chi detiene il lock ha bisogno di un altro thread dal pool
+  per eseguire l'endpoint sincrono, ma i thread sono occupati dalle richieste in attesa,
+  che vanno in timeout. Contribuisce il pool di connessioni SQLAlchemy predefinito
+  (`app/db.py`). Il report ha confermato la causa: con 200 thread, 60 richieste
+  contemporanee rispondono tutte 200.
+
+  Punto da correggere:
+  - File/modulo: app/uow.py, app/main.py (lifespan)
+  - Logica: le unità di lavoro vanno messe in coda nell'event loop, PRIMA di occupare
+    un thread o una connessione.
+    - Creare un `asyncio.Lock` per applicazione nel `lifespan` di `create_app`
+      (in `app.state`, non globale di modulo: ogni app ha il suo event loop).
+    - In `app/uow.py` aggiungere una dipendenza `async` con yield che acquisisce il lock
+      con timeout `LOCK_TIMEOUT_SECONDS`, solleva `DatabaseOccupato` allo scadere e
+      rilascia il lock in `finally`.
+    - `_unita_di_lavoro` deve dipendere da essa, anch'essa con `scope="function"`, così
+      il lock si rilascia dopo commit/rollback e prima dell'invio della risposta.
+    - Restano invariati `BEGIN IMMEDIATE` e il busy timeout di SQLite (servono contro
+      lock detenuti da altri processi), la gestione del savepoint, dei rifiuti e di
+      `SQLITE_BUSY`.
+    - La firma pubblica `UnitaDiLavoro` non cambia: i router non vanno modificati.
+    - In `app/routers/importazioni.py` il file deve continuare a essere ricevuto prima
+      di prendere il turno (oggi è garantito dall'ordine dei parametri: verificarlo).
+  - Non risolvere aumentando i thread del pool o le connessioni: sposta solo la soglia.
+
+  Nota: con un lock detenuto da un processo esterno, una richiesta già in coda può
+  attendere il turno e poi anche il busy timeout di SQLite (fino a circa 10 s in
+  totale). La singola richiesta isolata deve continuare a ricevere il 503 dopo circa 5 s.
+repos:
+  - gestionale-FE-BE
+depends_on: []
+priority: 1
+dod:
+  - "e2e/test_robustezza.py::test_molte_letture_contemporanee_non_danno_database_occupato passa"
+  - "l'intera suite di test (pytest tests e ./e2e/run.sh) resta verde, a parte l'eventuale test e2e di task-002 se non ancora applicato"
+regression:
+  - "e2e/test_robustezza.py::test_database_bloccato_da_altri_risponde_503 (503 tra 4 e 10 s con lock esterno)"
+  - "tests/test_task_003.py: 503 DATABASE_OCCUPATO tra 4,5 e 8 s, commit/rollback/savepoint e allineamento invariati"
+  - "tests/test_task_011.py::test_rinnovi_concorrenti e gli altri casi di concorrenza BR-50: la seconda richiesta riceve 409"
+  - "Il commit avviene prima dell'invio della risposta"
+  - "L'upload del CSV non tiene il lock mentre il file viene ricevuto; 413 e 415 invariati"

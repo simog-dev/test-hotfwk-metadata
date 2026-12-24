@@ -1,10 +1,10 @@
 activity: null
 attempt: 1
 branch: null
-completed_at: null
+completed_at: '2026-12-24T15:55:28.981855+00:00'
 note: ''
 reviewed_at: null
-reviewer: null
+reviewer: admin
 started_at: '2026-12-24T15:54:20.740952+00:00'
-status: awaiting_human
+status: awaiting_review
 step: brief

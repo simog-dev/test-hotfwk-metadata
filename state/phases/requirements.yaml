@@ -1,10 +1,10 @@
-activity: agent
+activity: null
 attempt: 1
 branch: null
-completed_at: null
+completed_at: '2026-12-24T15:57:24.386123+00:00'
 note: ''
 reviewed_at: null
 reviewer: null
 started_at: '2026-12-24T15:56:03.371319+00:00'
-status: running
+status: awaiting_review
 step: requirements

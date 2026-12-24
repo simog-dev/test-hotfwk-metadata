@@ -1,0 +1,705 @@
+diff --git a/app/static/comune.css b/app/static/comune.css
+index 4f36d65..acaf876 100644
+--- a/app/static/comune.css
++++ b/app/static/comune.css
+@@ -14,3 +14,9 @@ dialog { min-width: 24rem; border: 1px solid #ccd3da; border-radius: 0.4rem; }
+ dialog .azioni { display: flex; justify-content: flex-end; gap: 0.75rem; }
+ .filtri { display: flex; align-items: center; gap: 1rem; margin-bottom: 0.75rem; }
+ .azioni-scheda { display: flex; gap: 0.75rem; }
++fieldset { margin: 0 0 0.75rem; border: 1px solid #ccd3da; }
++.scelta { display: block; }
++.azioni-prestito, .restituzione { display: flex; align-items: flex-start; gap: 0.5rem; }
++.azioni-prestito { gap: 1.5rem; }
++.motivo { display: block; max-width: 12rem; }
++.esito:not(:empty) { margin-bottom: 0.75rem; padding: 0 0.75rem; border: 1px solid #ccd3da; background: #f4f6f8; }
+diff --git a/app/static/js/prestiti.js b/app/static/js/prestiti.js
+new file mode 100644
+index 0000000..16fb3c9
+--- /dev/null
++++ b/app/static/js/prestiti.js
+@@ -0,0 +1,375 @@
++// Nuovo prestito, prestiti attivi, rinnovo e restituzione (RF-008–010, RF-013).
++
++import { richiesta } from "./api.js";
++import { conferma } from "./conferma.js";
++import { elemento } from "./dom.js";
++import { formattaData, mostraErrore, testoDettaglio } from "./errori.js";
++import { invia } from "./invio.js";
++import { tabellaPaginata } from "./tabella.js";
++
++const nodo = (nome) => document.getElementById(nome);
++
++// Con più risultati si affina la ricerca.
++const RISULTATI = 20;
++
++const NON_RINNOVABILE = {
++  PRESTITO_NON_ATTIVO: "Il prestito non è attivo",
++  GIA_RINNOVATO: "Già rinnovato",
++  PRESTITO_SCADUTO: "Il prestito è scaduto",
++  PRENOTAZIONI_APERTE: "Ci sono prenotazioni aperte per l'attrezzatura",
++};
++
++const ESITI = [
++  ["REGOLARE", "Regolare"],
++  ["SMARRITA", "Smarrita"],
++  ["DANNEGGIATA", "Danneggiata"],
++];
++
++function nomeCompleto({ nome, cognome }) {
++  return `${nome} ${cognome}`;
++}
++
++/** Scelta di una sola voce tra i risultati di una ricerca. */
++function creaScelta(contenitore, { nome, suScelta }) {
++  let scelta = null;
++
++  return {
++    get valore() {
++      return scelta;
++    },
++    /** `voci`: `[{id, testo}]`. La scelta resta solo se è ancora tra le voci. */
++    mostra(voci, { vuoto, totale = voci.length } = {}) {
++      if (!voci.some(({ id }) => id === scelta)) {
++        scelta = null;
++      }
++      const righe = voci.map(({ id, testo }) => {
++        const radio = elemento("input", { type: "radio", name: nome, value: id });
++        radio.checked = id === scelta;
++        radio.addEventListener("change", () => {
++          scelta = id;
++          suScelta?.();
++        });
++        return elemento("label", { class: "scelta" }, radio, testo);
++      });
++      if (!righe.length && vuoto) {
++        righe.push(elemento("p", {}, vuoto));
++      }
++      if (totale > voci.length) {
++        righe.push(elemento("p", {}, "Ci sono altri risultati: affinare la ricerca."));
++      }
++      contenitore.replaceChildren(...righe);
++    },
++    azzera() {
++      scelta = null;
++      contenitore.replaceChildren();
++    },
++  };
++}
++
++function indirizzoRicerca(percorso, parametri) {
++  return `${percorso}?${new URLSearchParams(parametri)}`;
++}
++
++// --- Nuovo prestito ---------------------------------------------------------
++
++const avvisoNuovo = nodo("errore-nuovo");
++const registra = nodo("registra");
++
++// Con risposte fuori ordine vale solo l'ultima richiesta di ogni tipo.
++let ultimaPersone = 0;
++let ultimaIdoneita = 0;
++let ultimaCopie = 0;
++let ricercaCopie = null;
++
++const persone = creaScelta(nodo("persone"), {
++  nome: "persona",
++  suScelta: () => {
++    mostraErrore(avvisoNuovo, null);
++    nodo("registrato").textContent = "";
++    aggiornaScelte().catch((errore) => mostraErrore(avvisoNuovo, errore));
++  },
++});
++const copie = creaScelta(nodo("copie"), { nome: "copia" });
++
++async function cercaPersone() {
++  const corrente = ++ultimaPersone;
++  const q = nodo("cerca-persona").elements.q.value;
++  const parametri = { q, attiva: true, page_size: RISULTATI };
++  const pagina = await richiesta("GET", indirizzoRicerca("/api/persone", parametri));
++  if (corrente !== ultimaPersone) {
++    return;
++  }
++  persone.mostra(
++    pagina.items.map((persona) => ({
++      id: persona.id,
++      testo: `${nomeCompleto(persona)} (${persona.email})`,
++    })),
++    { vuoto: "Nessuna persona attiva trovata.", totale: pagina.total },
++  );
++  await aggiornaScelte();
++}
++
++async function mostraIdoneita() {
++  const corrente = ++ultimaIdoneita;
++  const personaId = persone.valore;
++  const contenitore = nodo("idoneita");
++  if (personaId === null) {
++    contenitore.replaceChildren();
++    return;
++  }
++  const { idoneita } = await richiesta("GET", `/api/persone/${personaId}`);
++  if (corrente !== ultimaIdoneita) {
++    return;
++  }
++  const voci = idoneita.motivi.map((motivo) => elemento("li", {}, testoDettaglio(motivo)));
++  contenitore.replaceChildren(
++    ...(idoneita.idonea
++      ? [elemento("p", {}, "Persona idonea a nuovi prestiti.")]
++      : [elemento("p", {}, "Persona non idonea a nuovi prestiti:"), elemento("ul", {}, ...voci)]),
++  );
++}
++
++/** Tutte le riserve in corso: l'API non le filtra per persona. */
++async function riserveDi(personaId) {
++  const riserve = [];
++  for (let page = 1; ; page++) {
++    const pagina = await richiesta(
++      "GET",
++      indirizzoRicerca("/api/riserve", { page, page_size: 200 }),
++    );
++    riserve.push(...pagina.items);
++    if (page * pagina.page_size >= pagina.total) {
++      return riserve.filter((riserva) => riserva.persona.id === personaId);
++    }
++  }
++}
++
++/** Le copie riservate alla persona scelta, poi quelle disponibili della ricerca. */
++async function mostraCopie() {
++  const corrente = ++ultimaCopie;
++  const personaId = persone.valore;
++  const q = ricercaCopie;
++  const [riservate, disponibili] = await Promise.all([
++    personaId === null ? [] : riserveDi(personaId),
++    q === null
++      ? null
++      : richiesta(
++          "GET",
++          indirizzoRicerca("/api/copie", { q, stato: "DISPONIBILE", page_size: RISULTATI }),
++        ),
++  ]);
++  if (corrente !== ultimaCopie) {
++    return;
++  }
++  const voci = [
++    ...riservate.map(({ copia, attrezzatura, ultimo_giorno }) => ({
++      id: copia.id,
++      testo:
++        `${copia.codice_inventario} — ${attrezzatura.nome} ` +
++        `(riservata alla persona fino al ${formattaData(ultimo_giorno)})`,
++    })),
++    ...(disponibili?.items ?? []).map((copia) => ({
++      id: copia.id,
++      testo: `${copia.codice_inventario} — ${copia.attrezzatura.nome} (disponibile)`,
++    })),
++  ];
++  copie.mostra(voci, {
++    vuoto: disponibili && "Nessuna copia selezionabile trovata.",
++    totale: voci.length + (disponibili ? disponibili.total - disponibili.items.length : 0),
++  });
++}
++
++/** Aggiorna quanto dipende dalla persona scelta. */
++async function aggiornaScelte() {
++  await Promise.all([mostraIdoneita(), mostraCopie()]);
++}
++
++function suRicerca(form, cerca) {
++  form.addEventListener("submit", (evento) => {
++    evento.preventDefault();
++    mostraErrore(avvisoNuovo, null);
++    nodo("registrato").textContent = "";
++    cerca().catch((errore) => mostraErrore(avvisoNuovo, errore));
++  });
++}
++
++suRicerca(nodo("cerca-persona"), cercaPersone);
++suRicerca(nodo("cerca-copia"), () => {
++  ricercaCopie = nodo("cerca-copia").elements.q.value;
++  return mostraCopie();
++});
++
++registra.addEventListener("click", async () => {
++  nodo("registrato").textContent = "";
++  const dati = { persona_id: persone.valore, copia_id: copie.valore };
++  if (dati.persona_id === null || dati.copia_id === null) {
++    mostraErrore(avvisoNuovo, new Error("Scegliere una persona e una copia."));
++    return;
++  }
++  let prestito;
++  const riuscita = await invia({
++    pulsante: registra,
++    avviso: avvisoNuovo,
++    azione: async () => {
++      prestito = await richiesta("POST", "/api/prestiti", dati);
++    },
++    // Dopo un successo il form si svuota; dopo un 409 la scelta resta, se ancora valida.
++    ricarica: () => (prestito ? elenco.ricarica() : ricarica()),
++  });
++  if (riuscita) {
++    azzeraNuovo();
++    nodo("registrato").textContent =
++      `Prestito registrato: scadenza ${formattaData(prestito.scadenza)}.`;
++  }
++});
++
++function azzeraNuovo() {
++  // Le risposte ancora in arrivo non devono ripopolare il form.
++  ultimaPersone++;
++  ultimaIdoneita++;
++  ultimaCopie++;
++  ricercaCopie = null;
++  persone.azzera();
++  copie.azzera();
++  nodo("idoneita").replaceChildren();
++  nodo("cerca-persona").reset();
++  nodo("cerca-copia").reset();
++}
++
++// --- Prestiti attivi --------------------------------------------------------
++
++const avvisoAttivi = nodo("errore-attivi");
++
++function pulsanteRinnovo(prestito, descrizione) {
++  const pulsante = elemento(
++    "button",
++    { type: "button", disabled: !prestito.rinnovabile },
++    "Rinnova",
++  );
++  if (!prestito.rinnovabile) {
++    const id = `motivo-${prestito.id}`;
++    pulsante.setAttribute("aria-describedby", id);
++    const motivo = prestito.motivo_non_rinnovabile;
++    return elemento(
++      "div",
++      {},
++      pulsante,
++      elemento("small", { id, class: "motivo" }, NON_RINNOVABILE[motivo] ?? motivo),
++    );
++  }
++  pulsante.addEventListener("click", async () => {
++    if (!(await conferma(`Rinnovare il prestito di ${descrizione}?`, "Rinnova"))) {
++      return;
++    }
++    nodo("esito").replaceChildren();
++    await invia({
++      pulsante,
++      avviso: avvisoAttivi,
++      azione: () => richiesta("POST", `/api/prestiti/${prestito.id}/rinnovo`),
++      ricarica,
++    });
++  });
++  return pulsante;
++}
++
++/** Ritardo, blocco e sorte della copia dopo una restituzione (RF-010). */
++async function mostraEsito(prestito, restituzione) {
++  const { giorni_ritardo: ritardo, bloccata_fino_al: blocco, copia, riserva } = restituzione;
++  let destinazione = "La copia è di nuovo disponibile.";
++  if (copia.stato === "FUORI_SERVIZIO") {
++    destinazione = "La copia è fuori servizio.";
++  } else if (riserva) {
++    // La risposta ha solo l'id: il nome serve per avvisare la persona.
++    const destinatario = await richiesta("GET", `/api/persone/${riserva.persona_id}`)
++      .then(nomeCompleto)
++      .catch(() => `persona n. ${riserva.persona_id}`);
++    destinazione =
++      `Nuova riserva: copia riservata a ${destinatario} ` +
++      `fino al ${formattaData(riserva.ultimo_giorno)}.`;
++  }
++  const righe = [
++    `Restituzione registrata: ${prestito.codice_inventario} da ${nomeCompleto(prestito.persona)}.`,
++    ritardo ? `Ritardo: ${ritardo === 1 ? "1 giorno" : `${ritardo} giorni`}.` : "Nessun ritardo.",
++    blocco ? `Persona bloccata fino al ${formattaData(blocco)}.` : "Nessun blocco.",
++    destinazione,
++  ];
++  nodo("esito").replaceChildren(...righe.map((riga) => elemento("p", {}, riga)));
++}
++
++function restituzione(prestito, descrizione) {
++  const esito = elemento(
++    "select",
++    { "aria-label": `Esito della restituzione di ${descrizione}` },
++    ...ESITI.map(([valore, testo]) => elemento("option", { value: valore }, testo)),
++  );
++  const pulsante = elemento("button", { type: "button" }, "Restituisci");
++  pulsante.addEventListener("click", async () => {
++    const scelto = esito.selectedOptions[0].textContent.toLowerCase();
++    const domanda = `Registrare la restituzione di ${descrizione} con esito “${scelto}”?`;
++    if (!(await conferma(domanda, "Restituisci"))) {
++      return;
++    }
++    nodo("esito").replaceChildren();
++    let risultato;
++    await invia({
++      pulsante,
++      avviso: avvisoAttivi,
++      azione: async () => {
++        risultato = await richiesta("POST", `/api/prestiti/${prestito.id}/restituzione`, {
++          esito: esito.value,
++        });
++      },
++      ricarica: async () => {
++        if (risultato) {
++          await mostraEsito(prestito, risultato);
++        }
++        await ricarica();
++      },
++    });
++  });
++  return elemento("div", { class: "restituzione" }, esito, pulsante);
++}
++
++function azioni(prestito) {
++  const descrizione = `${prestito.codice_inventario} (${nomeCompleto(prestito.persona)})`;
++  return elemento(
++    "div",
++    { class: "azioni-prestito" },
++    pulsanteRinnovo(prestito, descrizione),
++    restituzione(prestito, descrizione),
++  );
++}
++
++const filtri = nodo("filtri");
++
++function indirizzoElenco() {
++  return indirizzoRicerca("/api/prestiti", { q: filtri.elements.q.value });
++}
++
++const elenco = tabellaPaginata(nodo("elenco"), {
++  url: indirizzoElenco(),
++  colonne: [
++    { titolo: "Persona", valore: (prestito) => nomeCompleto(prestito.persona) },
++    { titolo: "Attrezzatura", valore: (prestito) => prestito.attrezzatura.nome },
++    { titolo: "Copia", valore: (prestito) => prestito.codice_inventario },
++    { titolo: "Inizio", valore: (prestito) => formattaData(prestito.data_inizio) },
++    { titolo: "Scadenza", valore: (prestito) => formattaData(prestito.scadenza) },
++    {
++      titolo: "Stato",
++      valore: (prestito) =>
++        prestito.scaduto ? elemento("strong", {}, "Scaduto") : "In corso",
++    },
++    { titolo: "Azioni", valore: azioni },
++  ],
++});
++
++filtri.addEventListener("submit", (evento) => {
++  evento.preventDefault();
++  mostraErrore(avvisoAttivi, null);
++  elenco.vai(indirizzoElenco());
++});
++
++/** Dopo un'operazione cambiano l'elenco, l'idoneità e le copie selezionabili. */
++async function ricarica() {
++  await Promise.all([elenco.ricarica(), aggiornaScelte()]);
++}
+diff --git a/app/static/js/scaduti.js b/app/static/js/scaduti.js
+new file mode 100644
+index 0000000..82b5eb3
+--- /dev/null
++++ b/app/static/js/scaduti.js
+@@ -0,0 +1,17 @@
++// Prestiti scaduti, nell'ordine deciso dal server (RF-014).
++
++import { formattaData } from "./errori.js";
++import { tabellaPaginata } from "./tabella.js";
++
++tabellaPaginata(document.getElementById("elenco"), {
++  url: "/api/prestiti/scaduti",
++  colonne: [
++    { titolo: "Cognome", valore: ({ persona }) => persona.cognome },
++    { titolo: "Nome", valore: ({ persona }) => persona.nome },
++    { titolo: "Email", valore: ({ persona }) => persona.email },
++    { titolo: "Attrezzatura", valore: (prestito) => prestito.attrezzatura },
++    { titolo: "Copia", valore: (prestito) => prestito.codice_inventario },
++    { titolo: "Scadenza", valore: (prestito) => formattaData(prestito.scadenza) },
++    { titolo: "Giorni di ritardo", valore: (prestito) => String(prestito.giorni_ritardo) },
++  ],
++});
+diff --git a/app/static/pagine/prestiti.html b/app/static/pagine/prestiti.html
+index 9992bbf..247038d 100644
+--- a/app/static/pagine/prestiti.html
++++ b/app/static/pagine/prestiti.html
+@@ -7,10 +7,44 @@
+   <link rel="stylesheet" href="/static/login/base.css">
+   <link rel="stylesheet" href="/static/comune.css">
+   <script type="module" src="/static/js/layout.js"></script>
++  <script type="module" src="/static/js/prestiti.js"></script>
+ </head>
+ <body>
+   <main>
+     <h1>Prestiti</h1>
++    <section aria-labelledby="titolo-nuovo">
++      <h2 id="titolo-nuovo">Nuovo prestito</h2>
++      <form id="cerca-persona" class="filtri" role="search" autocomplete="off">
++        <label>Cerca persona <input type="search" name="q" maxlength="200" placeholder="Nome, cognome o email"></label>
++        <button type="submit">Cerca persona</button>
++      </form>
++      <fieldset>
++        <legend>Persona</legend>
++        <div id="persone"></div>
++      </fieldset>
++      <div id="idoneita" role="status"></div>
++      <form id="cerca-copia" class="filtri" role="search" autocomplete="off">
++        <label>Cerca copia <input type="search" name="q" maxlength="200" placeholder="Inventario, codice o nome"></label>
++        <button type="submit">Cerca copia</button>
++      </form>
++      <fieldset>
++        <legend>Copia</legend>
++        <div id="copie"></div>
++      </fieldset>
++      <button type="button" id="registra">Registra prestito</button>
++      <div id="errore-nuovo" role="alert"></div>
++      <p id="registrato" role="status"></p>
++    </section>
++    <section aria-labelledby="titolo-attivi">
++      <h2 id="titolo-attivi">Prestiti attivi</h2>
++      <form id="filtri" class="filtri" role="search" autocomplete="off">
++        <label>Cerca prestito <input type="search" name="q" maxlength="200" placeholder="Persona, attrezzatura o inventario"></label>
++        <button type="submit">Cerca prestito</button>
++      </form>
++      <div id="esito" class="esito" role="status"></div>
++      <div id="errore-attivi" role="alert"></div>
++      <div id="elenco"></div>
++    </section>
+   </main>
+ </body>
+ </html>
+diff --git a/app/static/pagine/scaduti.html b/app/static/pagine/scaduti.html
+index d42d456..228a62a 100644
+--- a/app/static/pagine/scaduti.html
++++ b/app/static/pagine/scaduti.html
+@@ -7,10 +7,12 @@
+   <link rel="stylesheet" href="/static/login/base.css">
+   <link rel="stylesheet" href="/static/comune.css">
+   <script type="module" src="/static/js/layout.js"></script>
++  <script type="module" src="/static/js/scaduti.js"></script>
+ </head>
+ <body>
+   <main>
+     <h1>Prestiti scaduti</h1>
++    <div id="elenco"></div>
+   </main>
+ </body>
+ </html>
+diff --git a/tests/test_task_021.py b/tests/test_task_021.py
+new file mode 100644
+index 0000000..fd6ff95
+--- /dev/null
++++ b/tests/test_task_021.py
+@@ -0,0 +1,215 @@
++"""Test di accettazione del task-021: interfaccia dei prestiti e dei prestiti scaduti."""
++
++import re
++
++from playwright.sync_api import Locator, Page, expect
++
++from tests.test_task_020 import Api, giorno, sezione
++
++
++def apri_prestiti(page: Page, server: str) -> None:
++    page.goto(f"{server}/prestiti")
++
++
++def scegli_persona(page: Page, testo: str) -> None:
++    page.get_by_label("Cerca persona").fill(testo)
++    page.get_by_role("button", name="Cerca persona").click()
++    page.get_by_role("radio", name=testo).check()
++
++
++def cerca_copia(page: Page, testo: str) -> None:
++    page.get_by_label("Cerca copia").fill(testo)
++    page.get_by_role("button", name="Cerca copia").click()
++
++
++def copia(page: Page, codice: str) -> Locator:
++    return page.get_by_role("group", name="Copia").get_by_role(
++        "radio", name=re.compile(codice)
++    )
++
++
++def righe(page: Page) -> Locator:
++    return sezione(page, "Prestiti attivi").locator("tbody tr")
++
++
++def riga(page: Page, codice: str) -> Locator:
++    return righe(page).filter(has_text=codice)
++
++
++def agisci(page: Page, codice: str, azione: str) -> None:
++    riga(page, codice).get_by_role("button", name=azione, exact=True).click()
++    page.get_by_role("dialog").get_by_role("button", name=azione, exact=True).click()
++
++
++def test_registrazione_di_un_prestito_anche_su_copia_riservata(page, server):
++    api = Api(page, server)
++    anna = api.persona("Anna", "Verdi")
++    luca = api.persona("Luca", "Neri")
++    api.persona("Sara", "Galli")
++    disattivata = api.persona("Ugo", "Bruni")
++    api.post(f"persone/{disattivata}/disattiva")
++    proiettore, (riservata,) = api.attrezzatura("Proiettore", "INV-RIS")
++    api.attrezzatura("Tablet", "INV-LIB")
++    primo = api.prestito(luca, riservata)
++    api.prenota(anna, proiettore)
++    api.restituisci(primo)
++    apri_prestiti(page, server)
++    expect(righe(page)).to_have_text("Nessun risultato.")
++
++    # Solo le persone attive sono selezionabili.
++    page.get_by_label("Cerca persona").fill("Bruni")
++    page.get_by_role("button", name="Cerca persona").click()
++    expect(page.get_by_text("Nessuna persona attiva trovata.")).to_be_visible()
++
++    # La copia riservata non è proposta a chi non ne è titolare.
++    scegli_persona(page, "Sara Galli")
++    cerca_copia(page, "INV")
++    expect(copia(page, "INV-LIB")).to_be_visible()
++    expect(copia(page, "INV-RIS")).to_have_count(0)
++
++    # Lo è alla persona per cui è riservata.
++    scegli_persona(page, "Anna Verdi")
++    expect(copia(page, "INV-RIS")).to_have_accessible_name(
++        re.compile("riservata alla persona fino al 26/12/2026")
++    )
++    copia(page, "INV-RIS").check()
++    registra = page.get_by_role("button", name="Registra prestito")
++    registra.click()
++    expect(page.get_by_text("Prestito registrato: scadenza 07/01/2027.")).to_be_visible()
++    expect(righe(page)).to_have_count(1)
++    expect(riga(page, "INV-RIS")).to_contain_text("Anna Verdi")
++    # Il form è pronto per il prestito successivo.
++    expect(page.get_by_role("radio")).to_have_count(0)
++
++    # Prestito di una copia disponibile.
++    scegli_persona(page, "Sara Galli")
++    cerca_copia(page, "tablet")
++    copia(page, "INV-LIB").check()
++    registra.click()
++    expect(righe(page)).to_have_count(2)
++    expect(riga(page, "INV-LIB")).to_contain_text("Sara Galli")
++
++    # Ricerca tra i prestiti attivi.
++    page.get_by_label("Cerca prestito").fill("verdi")
++    page.get_by_role("button", name="Cerca prestito").click()
++    expect(righe(page)).to_have_count(1)
++    expect(righe(page)).to_contain_text("INV-RIS")
++
++
++def test_per_una_persona_non_idonea_sono_mostrati_tutti_i_motivi(page, server, clock):
++    giorno(clock, 12, 1)
++    api = Api(page, server)
++    anna = api.persona("Anna", "Verdi")
++    luca = api.persona("Luca", "Neri")
++    _, copie = api.attrezzatura("Tablet", *[f"INV-{n}" for n in range(6)])
++    in_ritardo = api.prestito(anna, copie[0])
++    api.prestito(anna, copie[1])
++    for id_copia in copie[2:5]:
++        api.prestito(luca, id_copia)
++    giorno(clock, 12, 20)
++    api.accedi()
++    api.restituisci(in_ritardo)
++    giorno(clock, 12, 24)
++    api.accedi()
++    apri_prestiti(page, server)
++    expect(righe(page)).to_have_count(4)
++
++    casi = [
++        ("Anna Verdi", ["Ha un prestito scaduto", "Persona bloccata fino al 25/12/2026"]),
++        ("Luca Neri", ["Limite di prestiti raggiunto", "Ha un prestito scaduto"]),
++    ]
++    for persona, motivi in casi:
++        scegli_persona(page, persona)
++        # I motivi si vedono già scegliendo la persona...
++        idoneita = page.get_by_role("status").filter(has_text="non idonea")
++        expect(idoneita.get_by_role("listitem")).to_have_text(motivi)
++
++        # ...e nel rifiuto del prestito.
++        cerca_copia(page, "INV-5")
++        copia(page, "INV-5").check()
++        page.get_by_role("button", name="Registra prestito").click()
++        errore = page.get_by_role("alert").filter(has_text="non può ricevere nuovi prestiti")
++        expect(errore.get_by_role("listitem")).to_have_text(motivi)
++        expect(righe(page)).to_have_count(4)
++
++
++def test_rinnovo_e_restituzione_aggiornano_l_elenco(page, server, clock):
++    giorno(clock, 12, 1)
++    api = Api(page, server)
++    anna = api.persona("Anna", "Verdi")
++    luca = api.persona("Luca", "Neri")
++    sara = api.persona("Sara", "Galli")
++    proiettore, (conteso,) = api.attrezzatura("Proiettore", "INV-P")
++    _, (tablet, altro) = api.attrezzatura("Tablet", "INV-T", "INV-U")
++    api.prestito(anna, conteso)
++    api.prenota(sara, proiettore)
++    giorno(clock, 12, 24)
++    api.accedi()
++    api.prestito(luca, tablet)
++    api.prestito(luca, altro)
++    apri_prestiti(page, server)
++    expect(righe(page)).to_have_count(3)
++
++    # Non rinnovabile: pulsante disabilitato, con il motivo.
++    rinnova = riga(page, "INV-P").get_by_role("button", name="Rinnova")
++    expect(rinnova).to_be_disabled()
++    expect(rinnova).to_have_accessible_description("Il prestito è scaduto")
++
++    # Rinnovo.
++    expect(riga(page, "INV-T")).to_contain_text("07/01/2027")
++    agisci(page, "INV-T", "Rinnova")
++    expect(riga(page, "INV-T")).to_contain_text("14/01/2027")
++    rinnova = riga(page, "INV-T").get_by_role("button", name="Rinnova")
++    expect(rinnova).to_be_disabled()
++    expect(rinnova).to_have_accessible_description("Già rinnovato")
++
++    # Restituzione in ritardo con una persona in coda.
++    agisci(page, "INV-P", "Restituisci")
++    expect(righe(page)).to_have_count(2)
++    expect(riga(page, "INV-P")).to_have_count(0)
++    esito = page.get_by_role("status").filter(has_text="Restituzione registrata")
++    expect(esito).to_contain_text("INV-P da Anna Verdi")
++    expect(esito).to_contain_text("Ritardo: 9 giorni.")
++    expect(esito).to_contain_text("Persona bloccata fino al 02/01/2027.")
++    expect(esito).to_contain_text(
++        "Nuova riserva: copia riservata a Sara Galli fino al 26/12/2026."
++    )
++
++    # Restituzione con esito diverso da regolare.
++    riga(page, "INV-U").get_by_label(re.compile("Esito")).select_option(label="Smarrita")
++    agisci(page, "INV-U", "Restituisci")
++    expect(righe(page)).to_have_count(1)
++    expect(esito).to_contain_text("Nessun ritardo.")
++    expect(esito).to_contain_text("Nessun blocco.")
++    expect(esito).to_contain_text("La copia è fuori servizio.")
++    persona = page.request.get(f"{server}/api/persone/{luca}/prestiti").json()
++    assert [voce["esito"] for voce in persona["items"]] == ["SMARRITA"]
++
++
++def test_scaduti_mostra_i_prestiti_nell_ordine_previsto(page, server, clock):
++    giorno(clock, 12, 1)
++    api = Api(page, server)
++    _, copie = api.attrezzatura("Tablet", *[f"INV-{n}" for n in range(5)])
++    # A parità di ritardo contano cognome e nome, senza distinzione di maiuscole.
++    for (nome, cognome), id_copia in zip(
++        [("Mario", "Rossi"), ("Anna", "rossi"), ("Zeno", "Bianchi")], copie, strict=False
++    ):
++        api.prestito(api.persona(nome, cognome), id_copia)
++    # Il ritardo maggiore precede l'ordine alfabetico.
++    giorno(clock, 11, 25)
++    api.accedi()
++    api.prestito(api.persona("Ugo", "Verdi"), copie[3])
++    # Non ancora scaduto: non compare.
++    giorno(clock, 12, 24)
++    api.accedi()
++    api.prestito(api.persona("Carla", "Alfa"), copie[4])
++
++    page.get_by_role("link", name="Scaduti").click()
++
++    celle = page.locator("tbody tr td:first-child, tbody tr td:nth-child(2)")
++    expect(celle).to_have_text(
++        ["Verdi", "Ugo", "Bianchi", "Zeno", "rossi", "Anna", "Rossi", "Mario"]
++    )
++    expect(page.locator("tbody tr td:last-child")).to_have_text(["15", "9", "9", "9"])
++    expect(page.locator("tbody tr").first).to_contain_text("ugo.verdi@example.org")
++    expect(page.locator("tbody tr").first).to_contain_text("09/12/2026")

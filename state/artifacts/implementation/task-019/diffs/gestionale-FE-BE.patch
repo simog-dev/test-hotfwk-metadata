@@ -1,0 +1,839 @@
+diff --git a/README.md b/README.md
+index 271c8b3..c847644 100644
+--- a/README.md
++++ b/README.md
+@@ -125,9 +125,10 @@ fornisce un client già autenticato.
+ ## Interfaccia
+ 
+ HTML, CSS e JS senza framework in `app/static/`: `login/` è pubblica, il resto è
+-protetto. Le pagine sono in `pagine/` e includono `js/layout.js`; componenti condivisi
+-in `js/` (`api.js`, `tabella.js`, `form.js`, `conferma.js`, `invio.js`). I dati si
+-inseriscono solo come testo: niente `innerHTML` e simili (lo verifica un test).
++protetto. Le pagine sono in `pagine/` e includono `js/layout.js`; in `js/` ci sono lo
++script di ogni pagina e i componenti condivisi (`api.js`, `tabella.js`, `form.js`,
++`conferma.js`, `invio.js`). I dati si inseriscono solo come testo: niente `innerHTML` e
++simili (lo verifica un test).
+ 
+ I test di interfaccia usano la fixture `server` di `tests/conftest.py`, che avvia
+ l'app su database temporaneo con `FakeClock`.
+diff --git a/app/main.py b/app/main.py
+index 984d61c..b4aa2bb 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -35,6 +35,7 @@ _STATIC_LOGIN = _STATIC / "login"
+ _PAGINE = {
+     "/": "disponibilita.html",
+     "/attrezzature": "attrezzature.html",
++    "/attrezzature/{attrezzatura_id:int}": "attrezzatura.html",
+     "/importa": "importa.html",
+     "/persone": "persone.html",
+     "/persone/{persona_id}": "persona.html",
+diff --git a/app/static/comune.css b/app/static/comune.css
+index acaf876..87dbb73 100644
+--- a/app/static/comune.css
++++ b/app/static/comune.css
+@@ -12,6 +12,8 @@ form .campo { display: block; margin-bottom: 0.75rem; }
+ form .campo input, form .campo select, form .campo textarea { display: block; min-width: 20rem; }
+ dialog { min-width: 24rem; border: 1px solid #ccd3da; border-radius: 0.4rem; }
+ dialog .azioni { display: flex; justify-content: flex-end; gap: 0.75rem; }
++section { margin-bottom: 2rem; }
++.azioni-riga { display: flex; gap: 0.5rem; }
+ .filtri { display: flex; align-items: center; gap: 1rem; margin-bottom: 0.75rem; }
+ .azioni-scheda { display: flex; gap: 0.75rem; }
+ fieldset { margin: 0 0 0.75rem; border: 1px solid #ccd3da; }
+diff --git a/app/static/js/attrezzatura.js b/app/static/js/attrezzatura.js
+new file mode 100644
+index 0000000..6e078c9
+--- /dev/null
++++ b/app/static/js/attrezzatura.js
+@@ -0,0 +1,284 @@
++// Dettaglio di un'attrezzatura: modifica, eliminazione, copie, coda e prenotazione
++// (RF-003, 004, 011).
++
++import { richiesta } from "./api.js";
++import { campiAttrezzatura } from "./campi.js";
++import { conferma } from "./conferma.js";
++import { elemento } from "./dom.js";
++import { formattaData, mostraErrore } from "./errori.js";
++import { creaForm } from "./form.js";
++import { invia } from "./invio.js";
++import { tabellaPaginata } from "./tabella.js";
++
++const STATI = {
++  DISPONIBILE: "Disponibile",
++  IN_PRESTITO: "In prestito",
++  RISERVATA: "Riservata",
++  FUORI_SERVIZIO: "Fuori servizio",
++};
++
++const id = Number(location.pathname.split("/").pop());
++const url = `/api/attrezzature/${id}`;
++const nodo = (nome) => document.getElementById(nome);
++
++let dati;
++let ultima = 0;
++let eliminata = false;
++
++const nomeCompleto = ({ nome, cognome }) => `${nome} ${cognome}`;
++
++async function ricarica() {
++  if (eliminata) {
++    return;
++  }
++  // Con risposte fuori ordine vale solo l'ultima richiesta.
++  const corrente = ++ultima;
++  const letti = await richiesta("GET", url);
++  if (corrente !== ultima) {
++    return;
++  }
++  dati = letti;
++  const { conteggi } = dati;
++  nodo("titolo").textContent = `${dati.nome} (${dati.codice})`;
++  nodo("conteggi").textContent =
++    `In servizio: ${conteggi.in_servizio} · Disponibili: ${conteggi.disponibili} · ` +
++    `In prestito: ${conteggi.in_prestito} · Riservate: ${conteggi.riservate} · ` +
++    `In attesa: ${conteggi.in_attesa}`;
++  mostraCopie();
++  mostraCoda();
++}
++
++function tabella(titoli, righe, vuoto) {
++  if (!righe.length) {
++    return elemento("p", {}, vuoto);
++  }
++  const intestazioni = titoli.map((titolo) => elemento("th", { scope: "col" }, titolo));
++  const corpo = righe.map((celle) =>
++    elemento("tr", {}, ...celle.map((cella) => elemento("td", {}, cella))),
++  );
++  return elemento(
++    "table",
++    {},
++    elemento("thead", {}, elemento("tr", {}, ...intestazioni)),
++    elemento("tbody", {}, ...corpo),
++  );
++}
++
++function pulsante(etichetta, suClic) {
++  const nuovo = elemento("button", { type: "button" }, etichetta);
++  nuovo.addEventListener("click", () => suClic(nuovo));
++  return nuovo;
++}
++
++// Copie
++
++function azzeraEsitoCopie() {
++  nodo("esito-copie").textContent = "";
++  mostraErrore(nodo("errore-copie"), null);
++}
++
++function azioneCopia(bottone, azione) {
++  azzeraEsitoCopie();
++  return invia({ pulsante: bottone, avviso: nodo("errore-copie"), azione, ricarica });
++}
++
++async function ritira(bottone, copia) {
++  let effetto = null;
++  await azioneCopia(bottone, async () => {
++    const risposta = await richiesta("POST", `/api/copie/${copia.id}/fuori-servizio`);
++    effetto = risposta.effetto_prenotazione;
++  });
++  if (effetto) {
++    nodo("esito-copie").textContent = testoEffetto(effetto);
++  }
++}
++
++// Il titolare si legge da `dati`, già aggiornato: la riga di prima del ritiro può essere
++// superata, se intanto la riserva è cambiata.
++function testoEffetto({ esito, prenotazione_id, nuova_copia_id }) {
++  const inizio = (voce) =>
++    voce?.persona ? `La prenotazione di ${nomeCompleto(voce.persona)}` : "La prenotazione";
++  if (esito === "RIASSEGNATA") {
++    const nuova = dati.copie.find((copia) => copia.id === nuova_copia_id);
++    return `${inizio(nuova)} è passata ${nuova ? `alla copia ${nuova.codice_inventario}` : "a un'altra copia"}.`;
++  }
++  const voce = dati.coda.find((altra) => altra.prenotazione_id === prenotazione_id);
++  const posizione = voce ? `, in posizione ${voce.posizione}` : "";
++  return `${inizio(voce)} è tornata in attesa${posizione}.`;
++}
++
++async function eliminaCopia(bottone, copia) {
++  if (await conferma(`Eliminare la copia ${copia.codice_inventario}?`, "Elimina")) {
++    await azioneCopia(bottone, () => richiesta("DELETE", `/api/copie/${copia.id}`));
++  }
++}
++
++function azioniCopia(copia) {
++  const azioni = [];
++  if (copia.stato === "DISPONIBILE" || copia.stato === "RISERVATA") {
++    azioni.push(pulsante("Fuori servizio", (bottone) => ritira(bottone, copia)));
++  }
++  if (copia.stato === "FUORI_SERVIZIO") {
++    azioni.push(
++      pulsante("Riattiva", (bottone) =>
++        azioneCopia(bottone, () => richiesta("POST", `/api/copie/${copia.id}/riattiva`)),
++      ),
++    );
++  }
++  if (copia.eliminabile) {
++    azioni.push(pulsante("Elimina", (bottone) => eliminaCopia(bottone, copia)));
++  }
++  return elemento("div", { class: "azioni-riga" }, ...azioni);
++}
++
++function mostraCopie() {
++  const righe = dati.copie.map((copia) => [
++    copia.codice_inventario,
++    STATI[copia.stato],
++    copia.persona ? nomeCompleto(copia.persona) : "",
++    copia.scadenza ? formattaData(copia.scadenza) : "",
++    azioniCopia(copia),
++  ]);
++  nodo("copie").replaceChildren(
++    tabella(
++      ["Codice inventario", "Stato", "Persona", "Scadenza o ultimo giorno", "Azioni"],
++      righe,
++      "Nessuna copia.",
++    ),
++  );
++}
++
++// Coda e prenotazione
++
++async function annulla(bottone, voce) {
++  const domanda = `Annullare la prenotazione di ${nomeCompleto(voce.persona)}?`;
++  if (await conferma(domanda, "Annulla prenotazione", "Indietro")) {
++    nodo("esito-prenotazione").textContent = "";
++    await invia({
++      pulsante: bottone,
++      avviso: nodo("errore-coda"),
++      azione: () => richiesta("POST", `/api/prenotazioni/${voce.prenotazione_id}/annulla`),
++      ricarica,
++    });
++  }
++}
++
++function mostraCoda() {
++  const righe = dati.coda.map((voce) => [
++    String(voce.posizione),
++    nomeCompleto(voce.persona),
++    // L'istante è già nel fuso dell'applicazione: si mostra senza convertirlo.
++    `${formattaData(voce.creata_il.slice(0, 10))} ${voce.creata_il.slice(11, 16)}`,
++    pulsante("Annulla prenotazione", (bottone) => annulla(bottone, voce)),
++  ]);
++  nodo("coda").replaceChildren(
++    tabella(["Posizione", "Persona", "Prenotata il", "Azioni"], righe, "Nessuna prenotazione in attesa."),
++  );
++}
++
++async function prenota(bottone, persona) {
++  nodo("esito-prenotazione").textContent = "";
++  let posizione;
++  const riuscita = await invia({
++    pulsante: bottone,
++    avviso: nodo("errore-prenotazione"),
++    azione: async () => {
++      const corpo = { persona_id: persona.id, attrezzatura_id: id };
++      ({ posizione } = await richiesta("POST", "/api/prenotazioni", corpo));
++    },
++    ricarica,
++  });
++  if (riuscita) {
++    nodo("esito-prenotazione").textContent =
++      `${nomeCompleto(persona)} è in coda, in posizione ${posizione}.`;
++  }
++}
++
++let persone = null;
++
++function cercaPersona({ q }) {
++  nodo("esito-prenotazione").textContent = "";
++  mostraErrore(nodo("errore-prenotazione"), null);
++  const indirizzo = `/api/persone?${new URLSearchParams({ q, attiva: true })}`;
++  if (persone) {
++    return persone.vai(indirizzo);
++  }
++  persone = tabellaPaginata(nodo("persone"), {
++    url: indirizzo,
++    pageSize: 10,
++    colonne: [
++      { titolo: "Persona", valore: nomeCompleto },
++      { titolo: "Email", valore: (persona) => persona.email },
++      {
++        titolo: "Azioni",
++        valore: (persona) => pulsante("Prenota", (bottone) => prenota(bottone, persona)),
++      },
++    ],
++  });
++}
++
++// Dati anagrafici e avvio
++
++async function elimina(bottone) {
++  if (!(await conferma(`Eliminare l'attrezzatura ${dati.nome}?`, "Elimina"))) {
++    return;
++  }
++  await invia({
++    pulsante: bottone,
++    avviso: nodo("errore-elimina"),
++    azione: async () => {
++      await richiesta("DELETE", url);
++      eliminata = true;
++      location.assign("/attrezzature");
++    },
++    ricarica,
++  });
++}
++
++function preparaPagina() {
++  const modifica = creaForm({
++    campi: campiAttrezzatura(dati),
++    azzera: false,
++    suInvio: async (valori) => {
++      nodo("esito-modifica")?.remove();
++      const salvata = await richiesta("PUT", url, valori);
++      // Il server toglie gli spazi esterni: il form mostra quanto è stato salvato.
++      for (const campo of ["codice", "nome", "descrizione"]) {
++        modifica.elements[campo].value = salvata[campo] ?? "";
++      }
++      modifica.append(elemento("p", { id: "esito-modifica", role: "status" }, "Modifiche salvate."));
++    },
++    ricarica,
++  });
++  nodo("modifica").append(modifica);
++  nodo("elimina").addEventListener("click", (evento) => elimina(evento.currentTarget));
++  nodo("nuova-copia").append(
++    creaForm({
++      campi: [
++        { nome: "codice_inventario", etichetta: "Codice inventario", required: true, maxlength: 50 },
++      ],
++      etichettaInvio: "Aggiungi copia",
++      suInvio: (valori) => {
++        azzeraEsitoCopie();
++        return richiesta("POST", `${url}/copie`, valori);
++      },
++      ricarica,
++    }),
++  );
++  nodo("ricerca-persona").append(
++    creaForm({
++      campi: [{ nome: "q", etichetta: "Nome, cognome o email", type: "search" }],
++      etichettaInvio: "Cerca persona",
++      azzera: false,
++      suInvio: cercaPersona,
++    }),
++  );
++  nodo("contenuto").hidden = false;
++}
++
++try {
++  await ricarica();
++  preparaPagina();
++} catch (errore) {
++  mostraErrore(nodo("errore"), errore);
++}
+diff --git a/app/static/js/attrezzature.js b/app/static/js/attrezzature.js
+new file mode 100644
+index 0000000..f75bb60
+--- /dev/null
++++ b/app/static/js/attrezzature.js
+@@ -0,0 +1,37 @@
++// Catalogo delle attrezzature: ricerca e creazione (RF-003).
++
++import { richiesta } from "./api.js";
++import { campiAttrezzatura } from "./campi.js";
++import { elemento } from "./dom.js";
++import { creaForm } from "./form.js";
++import { tabellaPaginata } from "./tabella.js";
++
++const tabella = tabellaPaginata(document.getElementById("elenco"), {
++  url: "/api/attrezzature",
++  colonne: [
++    { titolo: "Codice", valore: (voce) => voce.codice },
++    {
++      titolo: "Nome",
++      valore: (voce) => elemento("a", { href: `/attrezzature/${voce.id}` }, voce.nome),
++    },
++    { titolo: "Descrizione", valore: (voce) => voce.descrizione ?? "" },
++  ],
++});
++
++document.getElementById("creazione").append(
++  creaForm({
++    campi: campiAttrezzatura(),
++    etichettaInvio: "Crea",
++    suInvio: (valori) => richiesta("POST", "/api/attrezzature", valori),
++    ricarica: tabella.ricarica,
++  }),
++);
++
++document.getElementById("ricerca").append(
++  creaForm({
++    campi: [{ nome: "q", etichetta: "Codice o nome", type: "search", maxlength: 200 }],
++    etichettaInvio: "Cerca",
++    azzera: false,
++    suInvio: ({ q }) => tabella.vai(`/api/attrezzature?${new URLSearchParams({ q })}`),
++  }),
++);
+diff --git a/app/static/js/campi.js b/app/static/js/campi.js
+new file mode 100644
+index 0000000..42f2a55
+--- /dev/null
++++ b/app/static/js/campi.js
+@@ -0,0 +1,15 @@
++// Campi dell'anagrafica di un'attrezzatura, per creazione e modifica (§2.3).
++
++export function campiAttrezzatura(valori = {}) {
++  return [
++    { nome: "codice", etichetta: "Codice", required: true, maxlength: 50, value: valori.codice },
++    { nome: "nome", etichetta: "Nome", required: true, maxlength: 200, value: valori.nome },
++    {
++      nome: "descrizione",
++      etichetta: "Descrizione",
++      tipo: "textarea",
++      maxlength: 2000,
++      value: valori.descrizione,
++    },
++  ];
++}
+diff --git a/app/static/js/conferma.js b/app/static/js/conferma.js
+index 36e2cb9..4e22243 100644
+--- a/app/static/js/conferma.js
++++ b/app/static/js/conferma.js
+@@ -3,7 +3,7 @@
+ import { elemento } from "./dom.js";
+ 
+ /** Mostra `messaggio` in una finestra modale; risolve `true` solo se confermato. */
+-export function conferma(messaggio, etichettaConferma = "Conferma") {
++export function conferma(messaggio, etichettaConferma = "Conferma", etichettaAnnulla = "Annulla") {
+   const dialogo = elemento(
+     "dialog",
+     {},
+@@ -14,7 +14,7 @@ export function conferma(messaggio, etichettaConferma = "Conferma") {
+       elemento(
+         "div",
+         { class: "azioni" },
+-        elemento("button", { value: "annulla", autofocus: true }, "Annulla"),
++        elemento("button", { value: "annulla", autofocus: true }, etichettaAnnulla),
+         elemento("button", { value: "conferma" }, etichettaConferma),
+       ),
+     ),
+diff --git a/app/static/js/disponibilita.js b/app/static/js/disponibilita.js
+new file mode 100644
+index 0000000..269032f
+--- /dev/null
++++ b/app/static/js/disponibilita.js
+@@ -0,0 +1,20 @@
++// Disponibilità per attrezzatura (RF-013).
++
++import { elemento } from "./dom.js";
++import { tabellaPaginata } from "./tabella.js";
++
++tabellaPaginata(document.getElementById("elenco"), {
++  url: "/api/attrezzature",
++  colonne: [
++    { titolo: "Codice", valore: (voce) => voce.codice },
++    {
++      titolo: "Nome",
++      valore: (voce) => elemento("a", { href: `/attrezzature/${voce.id}` }, voce.nome),
++    },
++    { titolo: "In servizio", valore: (voce) => String(voce.copie.in_servizio) },
++    { titolo: "Disponibili", valore: (voce) => String(voce.copie.disponibili) },
++    { titolo: "In prestito", valore: (voce) => String(voce.copie.in_prestito) },
++    { titolo: "Riservate", valore: (voce) => String(voce.copie.riservate) },
++    { titolo: "In attesa", valore: (voce) => String(voce.in_attesa) },
++  ],
++});
+diff --git a/app/static/pagine/attrezzatura.html b/app/static/pagine/attrezzatura.html
+new file mode 100644
+index 0000000..a05190a
+--- /dev/null
++++ b/app/static/pagine/attrezzatura.html
+@@ -0,0 +1,46 @@
++<!doctype html>
++<html lang="it">
++<head>
++  <meta charset="utf-8">
++  <meta name="viewport" content="width=device-width, initial-scale=1">
++  <title>Attrezzatura — Prestito attrezzature</title>
++  <link rel="stylesheet" href="/static/login/base.css">
++  <link rel="stylesheet" href="/static/comune.css">
++  <script type="module" src="/static/js/layout.js"></script>
++  <script type="module" src="/static/js/attrezzatura.js"></script>
++</head>
++<body>
++  <main>
++    <h1 id="titolo">Attrezzatura</h1>
++    <div id="errore" role="alert"></div>
++    <div id="contenuto" hidden>
++      <section aria-labelledby="titolo-dati">
++        <h2 id="titolo-dati">Dati</h2>
++        <div id="modifica"></div>
++        <p><button type="button" id="elimina">Elimina attrezzatura</button></p>
++        <div id="errore-elimina" role="alert"></div>
++      </section>
++      <section aria-labelledby="titolo-copie">
++        <h2 id="titolo-copie">Copie</h2>
++        <p id="conteggi"></p>
++        <div id="nuova-copia"></div>
++        <p id="esito-copie" role="status"></p>
++        <div id="errore-copie" role="alert"></div>
++        <div id="copie"></div>
++      </section>
++      <section aria-labelledby="titolo-coda">
++        <h2 id="titolo-coda">Coda</h2>
++        <div id="errore-coda" role="alert"></div>
++        <div id="coda"></div>
++      </section>
++      <section aria-labelledby="titolo-prenotazione">
++        <h2 id="titolo-prenotazione">Nuova prenotazione</h2>
++        <div id="ricerca-persona"></div>
++        <p id="esito-prenotazione" role="status"></p>
++        <div id="errore-prenotazione" role="alert"></div>
++        <div id="persone"></div>
++      </section>
++    </div>
++  </main>
++</body>
++</html>
+diff --git a/app/static/pagine/attrezzature.html b/app/static/pagine/attrezzature.html
+index be1df05..7181030 100644
+--- a/app/static/pagine/attrezzature.html
++++ b/app/static/pagine/attrezzature.html
+@@ -7,10 +7,20 @@
+   <link rel="stylesheet" href="/static/login/base.css">
+   <link rel="stylesheet" href="/static/comune.css">
+   <script type="module" src="/static/js/layout.js"></script>
++  <script type="module" src="/static/js/attrezzature.js"></script>
+ </head>
+ <body>
+   <main>
+     <h1>Attrezzature</h1>
++    <section aria-labelledby="titolo-nuova">
++      <h2 id="titolo-nuova">Nuova attrezzatura</h2>
++      <div id="creazione"></div>
++    </section>
++    <section aria-labelledby="titolo-catalogo">
++      <h2 id="titolo-catalogo">Catalogo</h2>
++      <div id="ricerca"></div>
++      <div id="elenco"></div>
++    </section>
+   </main>
+ </body>
+ </html>
+diff --git a/app/static/pagine/disponibilita.html b/app/static/pagine/disponibilita.html
+index abc895a..cd4df54 100644
+--- a/app/static/pagine/disponibilita.html
++++ b/app/static/pagine/disponibilita.html
+@@ -7,10 +7,12 @@
+   <link rel="stylesheet" href="/static/login/base.css">
+   <link rel="stylesheet" href="/static/comune.css">
+   <script type="module" src="/static/js/layout.js"></script>
++  <script type="module" src="/static/js/disponibilita.js"></script>
+ </head>
+ <body>
+   <main>
+     <h1>Disponibilità</h1>
++    <div id="elenco"></div>
+   </main>
+ </body>
+ </html>
+diff --git a/tests/test_task_019.py b/tests/test_task_019.py
+new file mode 100644
+index 0000000..ce40819
+--- /dev/null
++++ b/tests/test_task_019.py
+@@ -0,0 +1,294 @@
++"""Test di accettazione del task-019: disponibilità, catalogo, copie, coda, prenotazione."""
++
++import re
++
++from playwright.sync_api import Page, expect
++
++from tests.test_task_018 import entra
++
++
++def api(page: Page, server: str, percorso: str, dati: dict | None = None) -> dict:
++    """Prepara i dati di prova con la sessione del browser, senza passare dalle pagine."""
++    token = page.request.get(f"{server}/api/auth/session").json()["csrf_token"]
++    risposta = page.request.post(
++        f"{server}/api/{percorso}", headers={"X-CSRF-Token": token}, data=dati
++    )
++    assert risposta.ok, risposta.text()
++    return risposta.json()
++
++
++def attrezzatura(page, server, codice, nome, *copie) -> tuple[int, list[int]]:
++    ident = api(page, server, "attrezzature", {"codice": codice, "nome": nome})["id"]
++    return ident, [
++        api(page, server, f"attrezzature/{ident}/copie", {"codice_inventario": c})["id"]
++        for c in copie
++    ]
++
++
++def persona(page, server, nome, cognome) -> int:
++    dati = {"nome": nome, "cognome": cognome, "email": f"{cognome}@example.org"}
++    return api(page, server, "persone", dati)["id"]
++
++
++def presta(page, server, persona_id, copia_id) -> int:
++    dati = {"persona_id": persona_id, "copia_id": copia_id}
++    return api(page, server, "prestiti", dati)["id"]
++
++
++def prenota(page, server, persona_id, attrezzatura_id) -> None:
++    dati = {"persona_id": persona_id, "attrezzatura_id": attrezzatura_id}
++    api(page, server, "prenotazioni", dati)
++
++
++def sezione(page: Page, nome: str):
++    return page.get_by_role("region", name=nome, exact=True)
++
++
++def riga(contenitore, testo: str):
++    return contenitore.get_by_role("row").filter(has_text=testo)
++
++
++def celle(contenitore, testo: str):
++    return riga(contenitore, testo).get_by_role("cell")
++
++
++def conferma(page: Page, etichetta: str) -> None:
++    page.get_by_role("dialog").get_by_role("button", name=etichetta, exact=True).click()
++
++
++def test_creazione_modifica_ed_eliminazione_con_errori_409(page, server):
++    entra(page, server)
++    attrezzatura(page, server, "CAM-01", "Fotocamera", "INV-1")
++    page.goto(f"{server}/attrezzature")
++    nuova = sezione(page, "Nuova attrezzatura")
++    catalogo = sezione(page, "Catalogo")
++
++    # Creazione: prima con un codice già usato, poi valida.
++    nuova.get_by_label("Codice").fill("cam-01")
++    nuova.get_by_label("Nome").fill("Proiettore")
++    nuova.get_by_label("Descrizione").fill("Full HD")
++    nuova.get_by_role("button", name="Crea").click()
++    expect(nuova.get_by_role("alert")).to_have_text(
++        "Esiste già un'attrezzatura con questo codice."
++    )
++    expect(nuova.get_by_label("Nome")).to_have_value("Proiettore")
++    nuova.get_by_label("Codice").fill("PRJ-01")
++    nuova.get_by_role("button", name="Crea").click()
++    expect(celle(catalogo, "PRJ-01")).to_have_text(["PRJ-01", "Proiettore", "Full HD"])
++    expect(nuova.get_by_label("Codice")).to_have_value("")
++    expect(nuova.get_by_role("alert")).to_have_count(0)
++
++    # Ricerca.
++    catalogo.get_by_label("Codice o nome").fill("proiet")
++    catalogo.get_by_role("button", name="Cerca").click()
++    expect(riga(catalogo, "CAM-01")).to_have_count(0)
++    expect(riga(catalogo, "PRJ-01")).to_have_count(1)
++
++    # Modifica: errore 409 senza perdere quanto digitato, poi salvataggio.
++    catalogo.get_by_role("link", name="Proiettore").click()
++    expect(page).to_have_url(re.compile(r"/attrezzature/\d+$"))
++    dati = sezione(page, "Dati")
++    expect(dati.get_by_label("Codice")).to_have_value("PRJ-01")
++    expect(dati.get_by_label("Descrizione")).to_have_value("Full HD")
++    dati.get_by_label("Codice").fill("CAM-01")
++    dati.get_by_label("Nome").fill("Videoproiettore")
++    dati.get_by_role("button", name="Salva").click()
++    expect(dati.get_by_role("alert").first).to_have_text(
++        "Esiste già un'attrezzatura con questo codice."
++    )
++    expect(dati.get_by_label("Nome")).to_have_value("Videoproiettore")
++    dati.get_by_label("Codice").fill("PRJ-02")
++    dati.get_by_label("Descrizione").fill("")
++    dati.get_by_role("button", name="Salva").click()
++    expect(dati.get_by_role("status")).to_have_text("Modifiche salvate.")
++    expect(page.get_by_role("heading", level=1)).to_have_text("Videoproiettore (PRJ-02)")
++    page.reload()
++    expect(dati.get_by_label("Codice")).to_have_value("PRJ-02")
++    expect(dati.get_by_label("Descrizione")).to_have_value("")
++
++    # Eliminazione rifiutata finché ci sono copie.
++    copie = sezione(page, "Copie")
++    copie.get_by_label("Codice inventario").fill("INV-2")
++    copie.get_by_role("button", name="Aggiungi copia").click()
++    expect(riga(copie, "INV-2")).to_have_count(1)
++    dati.get_by_role("button", name="Elimina attrezzatura").click()
++    conferma(page, "Elimina")
++    errore = dati.get_by_role("alert").filter(has_text="non può essere eliminata")
++    expect(errore).to_contain_text("Ha delle copie")
++
++    riga(copie, "INV-2").get_by_role("button", name="Elimina").click()
++    conferma(page, "Elimina")
++    expect(copie.get_by_text("Nessuna copia.")).to_be_visible()
++    dati.get_by_role("button", name="Elimina attrezzatura").click()
++    conferma(page, "Elimina")
++    expect(page).to_have_url(f"{server}/attrezzature")
++    expect(riga(sezione(page, "Catalogo"), "CAM-01")).to_have_count(1)
++    expect(page.get_by_text("Videoproiettore")).to_have_count(0)
++
++
++def test_aggiunta_ritiro_riattivazione_ed_eliminazione_di_una_copia(page, server):
++    entra(page, server)
++    ident, _ = attrezzatura(page, server, "PRJ-01", "Proiettore")
++    page.goto(f"{server}/attrezzature/{ident}")
++    copie = sezione(page, "Copie")
++    codice = copie.get_by_label("Codice inventario")
++    aggiungi = copie.get_by_role("button", name="Aggiungi copia")
++    voce = riga(copie, "INV-1")
++    stato = celle(copie, "INV-1").nth(1)
++
++    codice.fill("INV-1")
++    aggiungi.click()
++    expect(stato).to_have_text("Disponibile")
++    expect(copie.get_by_text("In servizio: 1 · Disponibili: 1")).to_be_visible()
++
++    codice.fill("inv-1")
++    aggiungi.click()
++    expect(copie.get_by_role("alert").filter(has_text="codice inventario")).to_be_visible()
++
++    voce.get_by_role("button", name="Fuori servizio").click()
++    expect(stato).to_have_text("Fuori servizio")
++    expect(copie.get_by_text("In servizio: 0 · Disponibili: 0")).to_be_visible()
++    expect(voce.get_by_role("button", name="Fuori servizio")).to_have_count(0)
++
++    voce.get_by_role("button", name="Riattiva").click()
++    expect(stato).to_have_text("Disponibile")
++    expect(voce.get_by_role("button", name="Riattiva")).to_have_count(0)
++
++    voce.get_by_role("button", name="Elimina").click()
++    conferma(page, "Annulla")
++    expect(voce).to_have_count(1)
++    voce.get_by_role("button", name="Elimina").click()
++    conferma(page, "Elimina")
++    expect(copie.get_by_text("Nessuna copia.")).to_be_visible()
++
++
++def test_ritiro_di_una_copia_riservata_mostra_l_effetto_sulla_prenotazione(page, server):
++    entra(page, server)
++    ident, (prima, seconda) = attrezzatura(page, server, "PRJ-01", "Proiettore", "INV-1", "INV-2")
++    anna, luca, sara = (
++        persona(page, server, nome, cognome)
++        for nome, cognome in (("Anna", "Verdi"), ("Luca", "Neri"), ("Sara", "Galli"))
++    )
++    presta(page, server, anna, prima)
++    prestito = presta(page, server, luca, seconda)
++    prenota(page, server, sara, ident)
++    # La restituzione riserva INV-2 a Sara; poi INV-3 è aggiunta e resta disponibile.
++    api(page, server, f"prestiti/{prestito}/restituzione", {})
++    api(page, server, f"attrezzature/{ident}/copie", {"codice_inventario": "INV-3"})
++    page.goto(f"{server}/attrezzature/{ident}")
++    copie = sezione(page, "Copie")
++    expect(celle(copie, "INV-2").nth(1)).to_have_text("Riservata")
++    expect(celle(copie, "INV-2").nth(2)).to_have_text("Sara Galli")
++
++    riga(copie, "INV-2").get_by_role("button", name="Fuori servizio").click()
++
++    expect(copie.get_by_role("status")).to_have_text(
++        "La prenotazione di Sara Galli è passata alla copia INV-3."
++    )
++    expect(celle(copie, "INV-3").nth(2)).to_have_text("Sara Galli")
++
++    riga(copie, "INV-3").get_by_role("button", name="Fuori servizio").click()
++
++    expect(copie.get_by_role("status")).to_have_text(
++        "La prenotazione di Sara Galli è tornata in attesa, in posizione 1."
++    )
++    expect(celle(sezione(page, "Coda"), "Sara Galli").nth(0)).to_have_text("1")
++
++
++def test_ritiro_con_pagina_superata_nomina_il_titolare_effettivo(page, server):
++    entra(page, server)
++    ident, (copia,) = attrezzatura(page, server, "PRJ-01", "Proiettore", "INV-1")
++    luca, sara, paolo = (
++        persona(page, server, nome, cognome)
++        for nome, cognome in (("Luca", "Neri"), ("Sara", "Galli"), ("Paolo", "Riva"))
++    )
++    page.goto(f"{server}/attrezzature/{ident}")
++    copie = sezione(page, "Copie")
++    ritira = riga(copie, "INV-1").get_by_role("button", name="Fuori servizio")
++    expect(celle(copie, "INV-1").nth(1)).to_have_text("Disponibile")
++
++    # A pagina aperta la copia diventa riservata a Sara.
++    prestito = presta(page, server, luca, copia)
++    dati = {"persona_id": sara, "attrezzatura_id": ident}
++    prenotazione = api(page, server, "prenotazioni", dati)["id"]
++    prenota(page, server, paolo, ident)
++    api(page, server, f"prestiti/{prestito}/restituzione", {})
++    ritira.click()
++    expect(copie.get_by_role("status")).to_have_text(
++        "La prenotazione di Sara Galli è tornata in attesa, in posizione 1."
++    )
++
++    # Riattivata, la copia torna a Sara; a pagina aperta passa a Paolo.
++    riga(copie, "INV-1").get_by_role("button", name="Riattiva").click()
++    expect(celle(copie, "INV-1").nth(2)).to_have_text("Sara Galli")
++    api(page, server, f"prenotazioni/{prenotazione}/annulla")
++    ritira.click()
++    expect(copie.get_by_role("status")).to_have_text(
++        "La prenotazione di Paolo Riva è tornata in attesa, in posizione 1."
++    )
++
++
++def test_prenotazione_comparsa_in_coda_e_annullamento(page, server):
++    entra(page, server)
++    ident, (copia,) = attrezzatura(page, server, "PRJ-01", "Proiettore", "INV-1")
++    anna = persona(page, server, "Anna", "Verdi")
++    persona(page, server, "Paolo", "Riva")
++    page.goto(f"{server}/attrezzature/{ident}")
++    prenotazione = sezione(page, "Nuova prenotazione")
++    coda = sezione(page, "Coda")
++    expect(coda.get_by_text("Nessuna prenotazione in attesa.")).to_be_visible()
++
++    prenotazione.get_by_label("Nome, cognome o email").fill("riva")
++    prenotazione.get_by_role("button", name="Cerca persona").click()
++    expect(riga(prenotazione, "Anna Verdi")).to_have_count(0)
++    prenota_paolo = riga(prenotazione, "Paolo Riva").get_by_role("button", name="Prenota")
++
++    # Con una copia disponibile la prenotazione è rifiutata.
++    prenota_paolo.click()
++    expect(prenotazione.get_by_role("alert").filter(has_text="copie disponibili")).to_be_visible()
++
++    presta(page, server, anna, copia)
++    prenota_paolo.click()
++
++    expect(prenotazione.get_by_role("status")).to_have_text(
++        "Paolo Riva è in coda, in posizione 1."
++    )
++    expect(celle(coda, "Paolo Riva")).to_have_text(
++        ["1", "Paolo Riva", "24/12/2026 13:00", "Annulla prenotazione"]
++    )
++
++    annulla = riga(coda, "Paolo Riva").get_by_role("button", name="Annulla prenotazione")
++    annulla.click()
++    conferma(page, "Indietro")
++    expect(riga(coda, "Paolo Riva")).to_have_count(1)
++    annulla.click()
++    conferma(page, "Annulla prenotazione")
++
++    expect(coda.get_by_text("Nessuna prenotazione in attesa.")).to_be_visible()
++    page.reload()
++    expect(coda.get_by_text("Nessuna prenotazione in attesa.")).to_be_visible()
++
++
++def test_la_home_mostra_conteggi_coerenti_con_i_dati(page, server):
++    entra(page, server)
++    persone = [persona(page, server, "Persona", f"P{n}") for n in range(5)]
++    # Fotocamera: una copia in prestito, una disponibile, una fuori servizio.
++    _, fotocamere = attrezzatura(page, server, "CAM-01", "Fotocamera", "C-1", "C-2", "C-3")
++    presta(page, server, persone[0], fotocamere[0])
++    api(page, server, f"copie/{fotocamere[2]}/fuori-servizio")
++    # Proiettore: una copia in prestito, una riservata, una persona ancora in attesa.
++    ident, proiettori = attrezzatura(page, server, "PRJ-01", "Proiettore", "P-1", "P-2")
++    presta(page, server, persone[1], proiettori[0])
++    prestito = presta(page, server, persone[2], proiettori[1])
++    prenota(page, server, persone[3], ident)
++    prenota(page, server, persone[4], ident)
++    api(page, server, f"prestiti/{prestito}/restituzione", {})
++    attrezzatura(page, server, "TAB-01", "Tablet")
++
++    page.goto(f"{server}/")
++
++    # Codice, nome, in servizio, disponibili, in prestito, riservate, in attesa.
++    main = page.get_by_role("main")
++    expect(celle(main, "CAM-01")).to_have_text(["CAM-01", "Fotocamera", "2", "1", "1", "0", "0"])
++    expect(celle(main, "PRJ-01")).to_have_text(["PRJ-01", "Proiettore", "2", "0", "1", "1", "1"])
++    expect(celle(main, "TAB-01")).to_have_text(["TAB-01", "Tablet", "0", "0", "0", "0", "0"])

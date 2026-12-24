@@ -1,0 +1,606 @@
+diff --git a/app/domain/coda.py b/app/domain/coda.py
+new file mode 100644
+index 0000000..fc995ef
+--- /dev/null
++++ b/app/domain/coda.py
+@@ -0,0 +1,25 @@
++"""Posizione nella coda delle prenotazioni (specifica §3.3, BR-17)."""
++
++from sqlalchemy import func, select, tuple_
++from sqlalchemy.orm import Session, aliased
++
++from app.models import Prenotazione, StatoPrenotazione
++
++
++def posizione_in_coda(session: Session, prenotazione_id: int) -> int | None:
++    """Rango da 1 per `(creata_il, id)`; `None` se la prenotazione non è in attesa."""
++    questa = aliased(Prenotazione)
++    altra = aliased(Prenotazione)
++    # Conta chi la precede in coda, lei compresa.
++    query = (
++        select(func.count())
++        .select_from(questa)
++        .join(altra, altra.attrezzatura_id == questa.attrezzatura_id)
++        .where(
++            questa.id == prenotazione_id,
++            questa.stato == StatoPrenotazione.IN_ATTESA,
++            altra.stato == StatoPrenotazione.IN_ATTESA,
++            tuple_(altra.creata_il, altra.id) <= tuple_(questa.creata_il, questa.id),
++        )
++    )
++    return session.execute(query).scalar_one() or None
+diff --git a/app/domain/conteggi.py b/app/domain/conteggi.py
+new file mode 100644
+index 0000000..5e290fd
+--- /dev/null
++++ b/app/domain/conteggi.py
+@@ -0,0 +1,64 @@
++"""Conteggi per attrezzatura con un numero fisso di query (BR-52)."""
++
++from collections.abc import Collection
++from dataclasses import dataclass
++
++from sqlalchemy import func, select
++from sqlalchemy.orm import Session
++
++from app.domain.copie import StatoCopia, stato_copia_sql
++from app.models import Copia, Prenotazione, StatoPrenotazione
++
++
++@dataclass(frozen=True)
++class Conteggi:
++    in_servizio: int = 0
++    """Somma di disponibili, in prestito e riservate."""
++    disponibili: int = 0
++    in_prestito: int = 0
++    riservate: int = 0
++    in_attesa: int = 0
++
++
++def conteggi_attrezzature(
++    session: Session, attrezzatura_ids: Collection[int]
++) -> dict[int, Conteggi]:
++    """Una voce per ogni id richiesto, a zero se non ha copie né prenotazioni."""
++    copie = (
++        select(Copia.attrezzatura_id, stato_copia_sql().label("stato"))
++        .where(Copia.attrezzatura_id.in_(attrezzatura_ids))
++        .subquery()
++    )
++    per_stato: dict[int, dict[str, int]] = {i: {} for i in attrezzatura_ids}
++    for attrezzatura_id, stato, numero in session.execute(
++        select(copie.c.attrezzatura_id, copie.c.stato, func.count()).group_by(
++            copie.c.attrezzatura_id, copie.c.stato
++        )
++    ):
++        per_stato[attrezzatura_id][stato] = numero
++
++    in_attesa = dict(
++        session.execute(
++            select(Prenotazione.attrezzatura_id, func.count())
++            .where(
++                Prenotazione.attrezzatura_id.in_(attrezzatura_ids),
++                Prenotazione.stato == StatoPrenotazione.IN_ATTESA,
++            )
++            .group_by(Prenotazione.attrezzatura_id)
++        ).all()
++    )
++
++    return {
++        attrezzatura_id: Conteggi(
++            in_servizio=sum(
++                numero
++                for stato, numero in stati.items()
++                if stato != StatoCopia.FUORI_SERVIZIO
++            ),
++            disponibili=stati.get(StatoCopia.DISPONIBILE, 0),
++            in_prestito=stati.get(StatoCopia.IN_PRESTITO, 0),
++            riservate=stati.get(StatoCopia.RISERVATA, 0),
++            in_attesa=in_attesa.get(attrezzatura_id, 0),
++        )
++        for attrezzatura_id, stati in per_stato.items()
++    }
+diff --git a/app/domain/copie.py b/app/domain/copie.py
+new file mode 100644
+index 0000000..f9cc6eb
+--- /dev/null
++++ b/app/domain/copie.py
+@@ -0,0 +1,54 @@
++"""Stato derivato di una copia (specifica §3.3).
++
++La regola è scritta una volta sola, come espressione SQL: così lettura della
++singola copia, filtri e paginazione non possono divergere. Nessuna data entra
++nel calcolo: le riserve oltre termine sono chiuse dall'allineamento, che
++precede ogni lettura (BR-20).
++"""
++
++from enum import StrEnum
++
++from sqlalchemy import ColumnElement, case, exists, literal, select
++from sqlalchemy.orm import Session
++
++from app.models import Copia, PeriodoServizio, Prestito, Riserva, StatoRiserva
++
++
++class StatoCopia(StrEnum):
++    DISPONIBILE = "DISPONIBILE"
++    IN_PRESTITO = "IN_PRESTITO"
++    RISERVATA = "RISERVATA"
++    FUORI_SERVIZIO = "FUORI_SERVIZIO"
++
++
++def stato_copia_sql() -> ColumnElement[str]:
++    """Stato della riga di `Copia` della query che usa l'espressione."""
++    # Correlate solo a `Copia`: la query esterna può unire anche queste tabelle.
++    in_prestito = (
++        exists()
++        .where(Prestito.copia_id == Copia.id, Prestito.data_restituzione.is_(None))
++        .correlate(Copia)
++    )
++    in_servizio = (
++        exists()
++        .where(PeriodoServizio.copia_id == Copia.id, PeriodoServizio.data_fine.is_(None))
++        .correlate(Copia)
++    )
++    riservata = (
++        exists()
++        .where(Riserva.copia_id == Copia.id, Riserva.stato == StatoRiserva.ATTIVA)
++        .correlate(Copia)
++    )
++    # L'ordine dei rami è la precedenza tra gli stati.
++    return case(
++        (in_prestito, literal(StatoCopia.IN_PRESTITO.value)),
++        (~in_servizio, literal(StatoCopia.FUORI_SERVIZIO.value)),
++        (riservata, literal(StatoCopia.RISERVATA.value)),
++        else_=literal(StatoCopia.DISPONIBILE.value),
++    )
++
++
++def stato_copia(session: Session, copia_id: int) -> StatoCopia:
++    """Stato di una copia esistente."""
++    query = select(stato_copia_sql()).select_from(Copia).where(Copia.id == copia_id)
++    return StatoCopia(session.execute(query).scalar_one())
+diff --git a/app/domain/idoneita.py b/app/domain/idoneita.py
+new file mode 100644
+index 0000000..9b39b8a
+--- /dev/null
++++ b/app/domain/idoneita.py
+@@ -0,0 +1,57 @@
++"""Idoneità di una persona a ricevere un prestito (BR-05, BR-15)."""
++
++from dataclasses import dataclass
++from datetime import date
++from enum import StrEnum
++
++from sqlalchemy import select
++from sqlalchemy.orm import Session
++
++from app.domain.prestiti import blocco_fino_al, prestito_scaduto
++from app.models import Persona, Prestito
++
++MAX_PRESTITI_ATTIVI = 3
++
++
++class MotivoNonIdoneita(StrEnum):
++    DISATTIVATA = "DISATTIVATA"
++    LIMITE_RAGGIUNTO = "LIMITE_RAGGIUNTO"
++    PRESTITO_SCADUTO = "PRESTITO_SCADUTO"
++    BLOCCATA = "BLOCCATA"
++
++
++@dataclass(frozen=True)
++class Motivo:
++    motivo: MotivoNonIdoneita
++    fino_al: date | None = None
++    """Valorizzato solo per `BLOCCATA`."""
++
++
++@dataclass(frozen=True)
++class Idoneita:
++    motivi: tuple[Motivo, ...]
++
++    @property
++    def idonea(self) -> bool:
++        return not self.motivi
++
++
++def idoneita(session: Session, persona: Persona, oggi: date) -> Idoneita:
++    """Valuta tutte le condizioni e riporta ognuna di quelle violate."""
++    attivi = session.scalars(
++        select(Prestito).where(
++            Prestito.persona_id == persona.id, Prestito.data_restituzione.is_(None)
++        )
++    ).all()
++    fino_al = blocco_fino_al(session, persona.id, oggi)
++
++    motivi = []
++    if not persona.attiva:
++        motivi.append(Motivo(MotivoNonIdoneita.DISATTIVATA))
++    if len(attivi) >= MAX_PRESTITI_ATTIVI:
++        motivi.append(Motivo(MotivoNonIdoneita.LIMITE_RAGGIUNTO))
++    if any(prestito_scaduto(p, oggi) for p in attivi):
++        motivi.append(Motivo(MotivoNonIdoneita.PRESTITO_SCADUTO))
++    if fino_al is not None:
++        motivi.append(Motivo(MotivoNonIdoneita.BLOCCATA, fino_al))
++    return Idoneita(tuple(motivi))
+diff --git a/app/domain/prestiti.py b/app/domain/prestiti.py
+new file mode 100644
+index 0000000..0571c1d
+--- /dev/null
++++ b/app/domain/prestiti.py
+@@ -0,0 +1,42 @@
++"""Scadenza, ritardo e blocco (specifica §3.3, BR-12, BR-13).
++
++`oggi` viene sempre dal Clock del chiamante.
++"""
++
++from datetime import date, timedelta
++
++from sqlalchemy import select
++from sqlalchemy.orm import Session
++
++from app.models import Prestito
++
++
++def prestito_scaduto(prestito: Prestito, oggi: date) -> bool:
++    return prestito.data_restituzione is None and prestito.scadenza < oggi
++
++
++def giorni_ritardo(prestito: Prestito, oggi: date) -> int:
++    """Per un prestito restituito il ritardo è fissato alla data di restituzione."""
++    fine = prestito.data_restituzione or oggi
++    return max(0, (fine - prestito.scadenza).days)
++
++
++def blocco_fino_al(session: Session, persona_id: int, oggi: date) -> date | None:
++    """Ultimo giorno di blocco, o `None` se la persona oggi non è bloccata.
++
++    Con più ritardi vale il blocco che termina più tardi: non si sommano.
++    """
++    in_ritardo = session.scalars(
++        select(Prestito).where(
++            Prestito.persona_id == persona_id,
++            Prestito.data_restituzione > Prestito.scadenza,
++        )
++    )
++    fine = max(
++        (
++            p.data_restituzione + timedelta(days=giorni_ritardo(p, oggi))
++            for p in in_ritardo
++        ),
++        default=None,
++    )
++    return fine if fine is not None and fine >= oggi else None
+diff --git a/tests/test_task_005.py b/tests/test_task_005.py
+new file mode 100644
+index 0000000..d1b0098
+--- /dev/null
++++ b/tests/test_task_005.py
+@@ -0,0 +1,328 @@
++"""Test di accettazione del task-005."""
++
++from datetime import UTC, date, datetime, timedelta
++from itertools import count
++
++import pytest
++from sqlalchemy import event, select
++from sqlalchemy.orm import Session
++
++from app.db import create_db_engine, init_schema
++from app.domain.coda import posizione_in_coda
++from app.domain.conteggi import Conteggi, conteggi_attrezzature
++from app.domain.copie import StatoCopia, stato_copia, stato_copia_sql
++from app.domain.idoneita import Motivo, MotivoNonIdoneita, idoneita
++from app.domain.prestiti import blocco_fino_al, giorni_ritardo, prestito_scaduto
++from app.models import (
++    Attrezzatura,
++    Copia,
++    PeriodoServizio,
++    Persona,
++    Prenotazione,
++    Prestito,
++    Riserva,
++)
++
++OGGI = date(2026, 12, 24)
++ISTANTE = datetime(2026, 12, 20, 9, tzinfo=UTC)
++
++_progressivo = count(1)
++
++
++@pytest.fixture
++def engine(tmp_path):
++    engine = create_db_engine(tmp_path / "app.db")
++    init_schema(engine)
++    yield engine
++    engine.dispose()
++
++
++@pytest.fixture
++def session(engine):
++    with Session(engine) as session:
++        yield session
++
++
++def salva(session, entita):
++    session.add(entita)
++    session.flush()
++    return entita
++
++
++def attrezzatura(session):
++    n = next(_progressivo)
++    return salva(session, Attrezzatura(codice=f"ATT-{n}", nome="Proiettore"))
++
++
++def persona(session, attiva=True):
++    n = next(_progressivo)
++    return salva(
++        session,
++        Persona(nome="Anna", cognome="Verdi", email=f"p{n}@example.org", attiva=attiva),
++    )
++
++
++def prenotazione(session, attrezzatura_id, stato="IN_ATTESA", creata_il=ISTANTE, **campi):
++    return salva(
++        session,
++        Prenotazione(
++            persona_id=persona(session).id,
++            attrezzatura_id=attrezzatura_id,
++            stato=stato,
++            creata_il=creata_il,
++            **campi,
++        ),
++    )
++
++
++def copia(
++    session,
++    attrezzatura_id,
++    *,
++    in_prestito=False,
++    in_servizio=True,
++    riservata=False,
++):
++    """Copia con i dati che ne determinano lo stato, anche in combinazioni anomale."""
++    esemplare = salva(
++        session,
++        Copia(
++            attrezzatura_id=attrezzatura_id,
++            codice_inventario=f"INV-{next(_progressivo)}",
++        ),
++    )
++    salva(
++        session,
++        PeriodoServizio(
++            copia_id=esemplare.id,
++            data_inizio=OGGI - timedelta(days=30),
++            data_fine=None if in_servizio else OGGI,
++            motivo_fine=None if in_servizio else "RITIRATA",
++        ),
++    )
++    if in_prestito:
++        prestito(session, persona(session).id, scadenza=OGGI, copia_id=esemplare.id)
++    if riservata:
++        salva(
++            session,
++            Riserva(
++                prenotazione_id=prenotazione(session, attrezzatura_id, "RISERVATA").id,
++                copia_id=esemplare.id,
++                data_assegnazione=OGGI,
++                ultimo_giorno=OGGI + timedelta(days=2),
++                stato="ATTIVA",
++            ),
++        )
++    return esemplare
++
++
++def prestito(session, persona_id, scadenza, reso=None, copia_id=None):
++    if copia_id is None:
++        copia_id = copia(session, attrezzatura(session).id).id
++    return salva(
++        session,
++        Prestito(
++            persona_id=persona_id,
++            copia_id=copia_id,
++            data_inizio=scadenza - timedelta(days=14),
++            scadenza=scadenza,
++            data_restituzione=reso,
++            esito=None if reso is None else "REGOLARE",
++        ),
++    )
++
++
++@pytest.mark.parametrize(
++    ("in_prestito", "in_servizio", "riservata", "atteso"),
++    [
++        (False, True, False, StatoCopia.DISPONIBILE),
++        (False, True, True, StatoCopia.RISERVATA),
++        (False, False, False, StatoCopia.FUORI_SERVIZIO),
++        (False, False, True, StatoCopia.FUORI_SERVIZIO),
++        (True, True, False, StatoCopia.IN_PRESTITO),
++        (True, True, True, StatoCopia.IN_PRESTITO),
++        (True, False, False, StatoCopia.IN_PRESTITO),
++        (True, False, True, StatoCopia.IN_PRESTITO),
++    ],
++)
++def test_stato_copia_e_precedenze(
++    session, in_prestito, in_servizio, riservata, atteso
++):
++    esemplare = copia(
++        session,
++        attrezzatura(session).id,
++        in_prestito=in_prestito,
++        in_servizio=in_servizio,
++        riservata=riservata,
++    )
++
++    assert stato_copia(session, esemplare.id) == atteso
++
++
++def test_lo_stato_in_sql_filtra_e_pagina(session):
++    base = attrezzatura(session).id
++    disponibili = []
++    for _ in range(3):
++        disponibili.append(copia(session, base).id)
++        copia(session, base, in_prestito=True)
++        copia(session, base, riservata=True)
++        copia(session, base, in_servizio=False)
++
++    query = (
++        select(Copia.id, stato_copia_sql())
++        .where(stato_copia_sql() == StatoCopia.DISPONIBILE)
++        .order_by(Copia.id)
++    )
++
++    pagine = [session.execute(query.limit(2).offset(o)).all() for o in (0, 2)]
++    assert [riga for pagina in pagine for riga in pagina] == [
++        (i, "DISPONIBILE") for i in disponibili
++    ]
++    assert [len(pagina) for pagina in pagine] == [2, 1]
++
++
++def test_lo_stato_in_sql_convive_con_join_sulle_stesse_tabelle(session):
++    base = attrezzatura(session).id
++    libera = copia(session, base).id
++    prestata = copia(session, base, in_prestito=True).id
++    riservata = copia(session, base, riservata=True).id
++    ritirata = copia(session, base, in_servizio=False).id
++    # Un prestito chiuso non influisce sullo stato.
++    prestito(session, persona(session).id, OGGI, reso=OGGI, copia_id=libera)
++
++    query = (
++        select(Copia.id, stato_copia_sql())
++        .outerjoin(Prestito, Prestito.copia_id == Copia.id)
++        .outerjoin(Riserva, Riserva.copia_id == Copia.id)
++        .outerjoin(PeriodoServizio, PeriodoServizio.copia_id == Copia.id)
++        .order_by(Copia.id)
++    )
++
++    assert session.execute(query).all() == [
++        (libera, "DISPONIBILE"),
++        (prestata, "IN_PRESTITO"),
++        (riservata, "RISERVATA"),
++        (ritirata, "FUORI_SERVIZIO"),
++    ]
++
++
++def test_resa_in_ritardo_blocca_fino_al_16_incluso(session):
++    anna = persona(session)
++    reso = prestito(session, anna.id, date(2026, 3, 10), reso=date(2026, 3, 13))
++
++    assert giorni_ritardo(reso, date(2026, 4, 1)) == 3
++    for giorno in (date(2026, 3, 13), date(2026, 3, 16)):
++        assert blocco_fino_al(session, anna.id, giorno) == date(2026, 3, 16)
++        assert idoneita(session, anna, giorno).motivi == (
++            Motivo(MotivoNonIdoneita.BLOCCATA, date(2026, 3, 16)),
++        )
++    assert blocco_fino_al(session, anna.id, date(2026, 3, 17)) is None
++    assert idoneita(session, anna, date(2026, 3, 17)).idonea
++
++
++def test_resa_in_scadenza_non_blocca(session):
++    anna = persona(session)
++    scadenza = date(2026, 3, 10)
++    reso = prestito(session, anna.id, scadenza, reso=scadenza)
++
++    assert giorni_ritardo(reso, date(2026, 4, 1)) == 0
++    assert blocco_fino_al(session, anna.id, scadenza) is None
++    assert idoneita(session, anna, scadenza).idonea
++
++
++def test_un_prestito_e_scaduto_dal_giorno_dopo_la_scadenza(session):
++    scadenza = date(2026, 3, 10)
++    attivo = prestito(session, persona(session).id, scadenza)
++
++    assert not prestito_scaduto(attivo, scadenza)
++    assert giorni_ritardo(attivo, scadenza) == 0
++    assert prestito_scaduto(attivo, date(2026, 3, 13))
++    assert giorni_ritardo(attivo, date(2026, 3, 13)) == 3
++
++
++def test_con_piu_ritardi_il_blocco_e_il_massimo(session):
++    anna = persona(session)
++    # Fino al 30/03 (10 giorni di ritardo) e fino al 27/03 (2 giorni).
++    prestito(session, anna.id, date(2026, 3, 10), reso=date(2026, 3, 20))
++    prestito(session, anna.id, date(2026, 3, 23), reso=date(2026, 3, 25))
++
++    assert blocco_fino_al(session, anna.id, date(2026, 3, 25)) == date(2026, 3, 30)
++    assert idoneita(session, anna, date(2026, 3, 31)).idonea
++
++
++def test_tutti_i_motivi_di_non_idoneita(session):
++    anna = persona(session, attiva=False)
++    prestito(
++        session,
++        anna.id,
++        OGGI - timedelta(days=10),
++        reso=OGGI - timedelta(days=2),
++    )
++    # Tre attivi, di cui uno scaduto: anche quello conta per il limite.
++    prestito(session, anna.id, OGGI - timedelta(days=1))
++    prestito(session, anna.id, OGGI + timedelta(days=5))
++    prestito(session, anna.id, OGGI + timedelta(days=5))
++
++    esito = idoneita(session, anna, OGGI)
++
++    assert not esito.idonea
++    assert esito.motivi == (
++        Motivo(MotivoNonIdoneita.DISATTIVATA),
++        Motivo(MotivoNonIdoneita.LIMITE_RAGGIUNTO),
++        Motivo(MotivoNonIdoneita.PRESTITO_SCADUTO),
++        Motivo(MotivoNonIdoneita.BLOCCATA, OGGI + timedelta(days=6)),
++    )
++
++
++def test_posizione_in_coda_per_istante_e_id(session):
++    base = attrezzatura(session).id
++    dopo = ISTANTE + timedelta(microseconds=1)
++    ultima = prenotazione(session, base, creata_il=dopo)
++    prima_a_pari_merito = prenotazione(session, base)
++    seconda_a_pari_merito = prenotazione(session, base)
++    # Fuori dalla coda: chiuse, già riservate o di un'altra attrezzatura.
++    annullata = prenotazione(session, base, "ANNULLATA", data_chiusura=OGGI)
++    riservata = prenotazione(session, base, "RISERVATA")
++    altrove = prenotazione(session, attrezzatura(session).id)
++
++    assert [
++        posizione_in_coda(session, p.id)
++        for p in (prima_a_pari_merito, seconda_a_pari_merito, ultima, altrove)
++    ] == [1, 2, 3, 1]
++    assert posizione_in_coda(session, annullata.id) is None
++    assert posizione_in_coda(session, riservata.id) is None
++
++
++def test_i_conteggi_usano_un_numero_fisso_di_query(engine, session):
++    ids = []
++    for _ in range(12):
++        base = attrezzatura(session).id
++        copia(session, base)
++        copia(session, base, in_prestito=True)
++        copia(session, base, in_prestito=True)
++        copia(session, base, riservata=True)
++        copia(session, base, in_servizio=False)
++        prenotazione(session, base)
++        ids.append(base)
++    vuota = attrezzatura(session).id
++
++    eseguite = []
++
++    def registra(_conn, _cursor, statement, *_):
++        eseguite.append(statement)
++
++    event.listen(engine, "before_cursor_execute", registra)
++
++    def misura(richiesti):
++        eseguite.clear()
++        risultato = conteggi_attrezzature(session, richiesti)
++        return len(eseguite), risultato
++
++    query_per_una, _ = misura(ids[:1])
++    query_per_tutte, risultato = misura([*ids, vuota])
++
++    assert query_per_una == query_per_tutte == 2
++    atteso = Conteggi(
++        in_servizio=4, disponibili=1, in_prestito=2, riservate=1, in_attesa=1
++    )
++    assert risultato == {**{i: atteso for i in ids}, vuota: Conteggi()}

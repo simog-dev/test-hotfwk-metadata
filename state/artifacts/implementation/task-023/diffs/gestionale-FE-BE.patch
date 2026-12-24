@@ -1,0 +1,229 @@
+diff --git a/app/static/js/report.js b/app/static/js/report.js
+new file mode 100644
+index 0000000..d2893ad
+--- /dev/null
++++ b/app/static/js/report.js
+@@ -0,0 +1,57 @@
++// Report di utilizzo nel periodo (RF-015). L'intervallo lo convalida il server.
++
++import { richiesta } from "./api.js";
++import { elemento } from "./dom.js";
++import { formattaData } from "./errori.js";
++import { invia } from "./invio.js";
++
++const form = document.getElementById("intervallo");
++const pulsante = form.querySelector("button");
++const avviso = document.getElementById("errore");
++const risultato = document.getElementById("risultato");
++
++const percentuale = new Intl.NumberFormat("it-IT", {
++  minimumFractionDigits: 1,
++  maximumFractionDigits: 1,
++});
++
++const COLONNE = [
++  { titolo: "Codice", valore: (riga) => riga.codice },
++  { titolo: "Attrezzatura", valore: (riga) => riga.nome },
++  { titolo: "Prestiti iniziati", valore: (riga) => String(riga.prestiti_iniziati) },
++  { titolo: "Giorni-copia in prestito", valore: (riga) => String(riga.giorni_copia_prestito) },
++  { titolo: "Giorni-copia in servizio", valore: (riga) => String(riga.giorni_copia_servizio) },
++  { titolo: "Tasso di utilizzo", valore: (riga) => `${percentuale.format(riga.tasso_utilizzo)}%` },
++];
++
++function tabella({ dal, al, righe }) {
++  const intestazioni = COLONNE.map(({ titolo }) => elemento("th", { scope: "col" }, titolo));
++  const corpo = righe.map((riga) =>
++    elemento("tr", {}, ...COLONNE.map(({ valore }) => elemento("td", {}, valore(riga)))),
++  );
++  if (!corpo.length) {
++    corpo.push(elemento("tr", {}, elemento("td", { colspan: COLONNE.length }, "Nessun risultato.")));
++  }
++  return elemento(
++    "table",
++    {},
++    elemento("caption", {}, `Utilizzo dal ${formattaData(dal)} al ${formattaData(al)}`),
++    elemento("thead", {}, elemento("tr", {}, ...intestazioni)),
++    elemento("tbody", {}, ...corpo),
++  );
++}
++
++form.addEventListener("submit", (evento) => {
++  evento.preventDefault();
++  const parametri = new URLSearchParams(new FormData(form));
++  invia({
++    pulsante,
++    avviso,
++    azione: async () => {
++      // Un errore non deve lasciare in vista il report di un altro intervallo.
++      risultato.replaceChildren();
++      const report = await richiesta("GET", `/api/report/utilizzo?${parametri}`);
++      risultato.replaceChildren(tabella(report));
++    },
++  });
++});
+diff --git a/app/static/js/riserve.js b/app/static/js/riserve.js
+new file mode 100644
+index 0000000..45e4d11
+--- /dev/null
++++ b/app/static/js/riserve.js
+@@ -0,0 +1,15 @@
++// Riserve in corso: le persone da avvisare, nell'ordine deciso dal server (RF-013).
++
++import { formattaData } from "./errori.js";
++import { tabellaPaginata } from "./tabella.js";
++
++tabellaPaginata(document.getElementById("elenco"), {
++  url: "/api/riserve",
++  colonne: [
++    { titolo: "Nome", valore: ({ persona }) => `${persona.nome} ${persona.cognome}` },
++    { titolo: "Email", valore: ({ persona }) => persona.email },
++    { titolo: "Attrezzatura", valore: ({ attrezzatura }) => attrezzatura.nome },
++    { titolo: "Copia", valore: ({ copia }) => copia.codice_inventario },
++    { titolo: "Ultimo giorno", valore: (riserva) => formattaData(riserva.ultimo_giorno) },
++  ],
++});
+diff --git a/app/static/pagine/report.html b/app/static/pagine/report.html
+index 81a5a9a..bd9ee4e 100644
+--- a/app/static/pagine/report.html
++++ b/app/static/pagine/report.html
+@@ -7,10 +7,18 @@
+   <link rel="stylesheet" href="/static/login/base.css">
+   <link rel="stylesheet" href="/static/comune.css">
+   <script type="module" src="/static/js/layout.js"></script>
++  <script type="module" src="/static/js/report.js"></script>
+ </head>
+ <body>
+   <main>
+     <h1>Report di utilizzo</h1>
++    <form id="intervallo" class="filtri" autocomplete="off">
++      <label>Dal <input type="date" name="dal"></label>
++      <label>Al <input type="date" name="al"></label>
++      <button type="submit">Mostra report</button>
++    </form>
++    <div id="errore" role="alert"></div>
++    <div id="risultato"></div>
+   </main>
+ </body>
+ </html>
+diff --git a/app/static/pagine/riserve.html b/app/static/pagine/riserve.html
+index abb011f..f0ef61c 100644
+--- a/app/static/pagine/riserve.html
++++ b/app/static/pagine/riserve.html
+@@ -7,10 +7,13 @@
+   <link rel="stylesheet" href="/static/login/base.css">
+   <link rel="stylesheet" href="/static/comune.css">
+   <script type="module" src="/static/js/layout.js"></script>
++  <script type="module" src="/static/js/riserve.js"></script>
+ </head>
+ <body>
+   <main>
+     <h1>Riserve in corso</h1>
++    <p>Persone da avvisare: la copia resta riservata fino all'ultimo giorno indicato.</p>
++    <div id="elenco"></div>
+   </main>
+ </body>
+ </html>
+diff --git a/tests/test_task_023.py b/tests/test_task_023.py
+new file mode 100644
+index 0000000..695f2c6
+--- /dev/null
++++ b/tests/test_task_023.py
+@@ -0,0 +1,98 @@
++"""Test di accettazione del task-023: riserve in corso e report di utilizzo."""
++
++from playwright.sync_api import Page, expect
++
++from tests.test_task_020 import Api, giorno
++
++
++def mostra_report(page: Page, dal: str, al: str) -> None:
++    page.get_by_label("Dal").fill(dal)
++    page.get_by_label("Al", exact=True).fill(al)
++    page.get_by_role("button", name="Mostra report").click()
++
++
++def test_riserve_ordinate_per_ultimo_giorno(page, server, clock):
++    giorno(clock, 12, 20)
++    api = Api(page, server)
++    anna = api.persona("Anna", "Verdi")
++    luca = api.persona("Luca", "Neri")
++    sara = api.persona("Sara", "Galli")
++    proiettore, (copia_proiettore,) = api.attrezzatura("Proiettore", "INV-P")
++    tablet, (copia_tablet,) = api.attrezzatura("Tablet", "INV-T")
++    primo = api.prestito(sara, copia_proiettore)
++    secondo = api.prestito(sara, copia_tablet)
++    # La prima prenotazione è quella che scadrà per ultima.
++    api.prenota(anna, proiettore)
++    api.prenota(luca, tablet)
++    giorno(clock, 12, 23)
++    api.accedi()
++    api.restituisci(secondo)
++    giorno(clock, 12, 24)
++    api.accedi()
++    api.restituisci(primo)
++
++    page.get_by_role("link", name="Riserve").click()
++
++    expect(page.get_by_role("columnheader")).to_have_text(
++        ["Nome", "Email", "Attrezzatura", "Copia", "Ultimo giorno"]
++    )
++    righe = page.locator("tbody tr")
++    expect(righe).to_have_count(2)
++    expect(righe.nth(0).get_by_role("cell")).to_have_text(
++        ["Luca Neri", "luca.neri@example.org", "Tablet", "INV-T", "25/12/2026"]
++    )
++    expect(righe.nth(1).get_by_role("cell")).to_have_text(
++        ["Anna Verdi", "anna.verdi@example.org", "Proiettore", "INV-P", "26/12/2026"]
++    )
++
++
++def test_report_mostra_le_righe_dell_intervallo(page, server, clock):
++    giorno(clock, 12, 1)
++    api = Api(page, server)
++    anna = api.persona("Anna", "Verdi")
++    _, (copia_proiettore,) = api.attrezzatura("Proiettore", "INV-P")
++    _, (copia_tablet,) = api.attrezzatura("Tablet", "INV-T")
++    proiettore = api.prestito(anna, copia_proiettore)
++    tablet = api.prestito(anna, copia_tablet)
++    giorno(clock, 12, 5)
++    api.accedi()
++    api.restituisci(proiettore)
++    proiettore = api.prestito(anna, copia_proiettore)
++    giorno(clock, 12, 8)
++    api.accedi()
++    api.restituisci(proiettore)
++    giorno(clock, 12, 13)
++    api.accedi()
++    api.restituisci(tablet)
++    giorno(clock, 12, 24)
++    api.accedi()
++
++    page.get_by_role("link", name="Report").click()
++    mostra_report(page, "2026-12-01", "2026-12-24")
++
++    # Ordine per tasso decrescente.
++    righe = page.locator("tbody tr")
++    expect(righe).to_have_count(2)
++    expect(righe.nth(0).get_by_role("cell")).to_have_text(
++        ["Tablet", "Tablet", "1", "13", "24", "54,2%"]
++    )
++    expect(righe.nth(1).get_by_role("cell")).to_have_text(
++        ["Proiettore", "Proiettore", "2", "8", "24", "33,3%"]
++    )
++
++
++def test_report_con_intervallo_non_valido_mostra_l_errore(page, server):
++    api = Api(page, server)
++    api.attrezzatura("Tablet", "INV-T")
++    page.get_by_role("link", name="Report").click()
++    errore = page.get_by_role("alert").filter(has_text="L'intervallo non è valido")
++    righe = page.locator("tbody tr")
++
++    # `dal` successivo ad `al`, poi `al` futura; il report precedente non resta in vista.
++    for dal, al in [("2026-12-24", "2026-12-01"), ("2026-12-01", "2026-12-25")]:
++        mostra_report(page, "2026-12-24", "2026-12-24")
++        expect(righe).to_have_count(1)
++        expect(errore).to_have_count(0)
++        mostra_report(page, dal, al)
++        expect(errore).to_be_visible()
++        expect(page.get_by_role("table")).to_have_count(0)

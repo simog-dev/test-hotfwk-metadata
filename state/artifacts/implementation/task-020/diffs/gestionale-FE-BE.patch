@@ -1,0 +1,718 @@
+diff --git a/app/main.py b/app/main.py
+index ca80c67..984d61c 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -37,6 +37,7 @@ _PAGINE = {
+     "/attrezzature": "attrezzature.html",
+     "/importa": "importa.html",
+     "/persone": "persone.html",
++    "/persone/{persona_id}": "persona.html",
+     "/prestiti": "prestiti.html",
+     "/scaduti": "scaduti.html",
+     "/riserve": "riserve.html",
+diff --git a/app/static/comune.css b/app/static/comune.css
+index 10db231..4f36d65 100644
+--- a/app/static/comune.css
++++ b/app/static/comune.css
+@@ -12,3 +12,5 @@ form .campo { display: block; margin-bottom: 0.75rem; }
+ form .campo input, form .campo select, form .campo textarea { display: block; min-width: 20rem; }
+ dialog { min-width: 24rem; border: 1px solid #ccd3da; border-radius: 0.4rem; }
+ dialog .azioni { display: flex; justify-content: flex-end; gap: 0.75rem; }
++.filtri { display: flex; align-items: center; gap: 1rem; margin-bottom: 0.75rem; }
++.azioni-scheda { display: flex; gap: 0.75rem; }
+diff --git a/app/static/js/errori.js b/app/static/js/errori.js
+index e4f5a09..1b4704c 100644
+--- a/app/static/js/errori.js
++++ b/app/static/js/errori.js
+@@ -19,7 +19,7 @@ export function formattaData(iso) {
+   return iso.split("-").reverse().join("/");
+ }
+ 
+-function testoDettaglio({ riga, campo, motivo, fino_al }) {
++export function testoDettaglio({ riga, campo, motivo, fino_al }) {
+   const posizione = [riga === undefined ? null : `Riga ${riga}`, campo].filter(Boolean).join(", ");
+   let testo = MOTIVI[motivo] ?? motivo;
+   if (fino_al) {
+diff --git a/app/static/js/persona.js b/app/static/js/persona.js
+new file mode 100644
+index 0000000..6253640
+--- /dev/null
++++ b/app/static/js/persona.js
+@@ -0,0 +1,205 @@
++// Scheda di una persona (RF-006, RF-007).
++
++import { richiesta } from "./api.js";
++import { conferma } from "./conferma.js";
++import { elemento } from "./dom.js";
++import { formattaData, mostraErrore, testoDettaglio } from "./errori.js";
++import { creaForm } from "./form.js";
++import { invia } from "./invio.js";
++import { tabellaPaginata } from "./tabella.js";
++
++const id = location.pathname.split("/")[2];
++const url = `/api/persone/${id}`;
++const nodo = (nome) => document.getElementById(nome);
++
++const STATI_PRENOTAZIONE = { IN_ATTESA: "In attesa", RISERVATA: "Riservata" };
++const ESITI = { REGOLARE: "Regolare", SMARRITA: "Smarrita", DANNEGGIATA: "Danneggiata" };
++
++let persona;
++let storico;
++let ultima = 0;
++
++function nomeCompleto() {
++  return `${persona.nome} ${persona.cognome}`;
++}
++
++function giorni(numero) {
++  return numero === 1 ? "1 giorno" : `${numero} giorni`;
++}
++
++/** Tabella di un elenco non paginato; senza righe mostra `vuoto`. */
++function tabella(intestazioni, righe, vuoto) {
++  if (!righe.length) {
++    return elemento("p", {}, vuoto);
++  }
++  const testata = intestazioni.map((titolo) => elemento("th", { scope: "col" }, titolo));
++  const corpo = righe.map((celle) =>
++    elemento("tr", {}, ...celle.map((cella) => elemento("td", {}, cella))),
++  );
++  return elemento(
++    "table",
++    {},
++    elemento("thead", {}, elemento("tr", {}, ...testata)),
++    elemento("tbody", {}, ...corpo),
++  );
++}
++
++function mostraIdoneita({ idonea, motivi }) {
++  const voci = motivi.map((motivo) => elemento("li", {}, testoDettaglio(motivo)));
++  nodo("idoneita").replaceChildren(
++    elemento("p", {}, idonea ? "Idonea a nuovi prestiti." : "Non idonea a nuovi prestiti:"),
++    ...(idonea ? [] : [elemento("ul", {}, ...voci)]),
++  );
++}
++
++function mostraPrestitiAttivi(prestiti) {
++  nodo("attivi").replaceChildren(
++    tabella(
++      ["Attrezzatura", "Copia", "Inizio", "Scadenza", "Rinnovato", "Stato"],
++      prestiti.map((prestito) => [
++        prestito.attrezzatura,
++        prestito.codice_inventario,
++        formattaData(prestito.data_inizio),
++        formattaData(prestito.scadenza),
++        prestito.rinnovato ? "Sì" : "No",
++        prestito.scaduto
++          ? elemento("strong", {}, `Scaduto da ${giorni(prestito.giorni_ritardo)}`)
++          : "In corso",
++      ]),
++      "Nessun prestito attivo.",
++    ),
++  );
++}
++
++function pulsanteAnnulla(prenotazione) {
++  const pulsante = elemento("button", { type: "button" }, "Annulla prenotazione");
++  pulsante.addEventListener("click", async () => {
++    const domanda = `Annullare la prenotazione di ${prenotazione.attrezzatura}?`;
++    if (await conferma(domanda, "Annulla prenotazione")) {
++      await invia({
++        pulsante,
++        avviso: nodo("errore-prenotazioni"),
++        azione: () => richiesta("POST", `/api/prenotazioni/${prenotazione.id}/annulla`),
++        ricarica,
++      });
++    }
++  });
++  return pulsante;
++}
++
++function mostraPrenotazioni(prenotazioni) {
++  nodo("prenotazioni").replaceChildren(
++    tabella(
++      ["Attrezzatura", "Stato", "Posizione in coda", "Ritiro entro", "Azioni"],
++      prenotazioni.map((prenotazione) => [
++        prenotazione.attrezzatura,
++        STATI_PRENOTAZIONE[prenotazione.stato] ?? prenotazione.stato,
++        prenotazione.posizione ?? "—",
++        prenotazione.ultimo_giorno ? formattaData(prenotazione.ultimo_giorno) : "—",
++        pulsanteAnnulla(prenotazione),
++      ]),
++      "Nessuna prenotazione aperta.",
++    ),
++  );
++}
++
++/** Aggiorna tutto tranne il form, per non perdere quanto si sta scrivendo. */
++function mostra(scheda) {
++  persona = scheda;
++  nodo("titolo").textContent = nomeCompleto();
++  nodo("stato").textContent = `Stato: ${persona.attiva ? "attiva" : "disattivata"}`;
++  nodo("disattiva").hidden = !persona.attiva;
++  nodo("riattiva").hidden = persona.attiva;
++  mostraIdoneita(persona.idoneita);
++  mostraPrestitiAttivi(persona.prestiti_attivi);
++  mostraPrenotazioni(persona.prenotazioni_aperte);
++}
++
++async function ricarica() {
++  // Con risposte fuori ordine vale solo l'ultima richiesta.
++  const corrente = ++ultima;
++  const scheda = await richiesta("GET", url);
++  if (corrente === ultima) {
++    mostra(scheda);
++    await storico.ricarica();
++  }
++}
++
++function creaFormAnagrafica() {
++  const campi = [
++    ["nome", "Nome"],
++    ["cognome", "Cognome"],
++    ["email", "Email"],
++  ];
++  const form = creaForm({
++    campi: campi.map(([nome, etichetta]) => ({ nome, etichetta, value: persona[nome] })),
++    etichettaInvio: "Salva modifiche",
++    azzera: false,
++    suInvio: async (valori) => {
++      nodo("salvato").textContent = "";
++      const salvata = await richiesta("PUT", url, valori);
++      // Il server toglie gli spazi esterni: si mostrano i valori registrati.
++      for (const [nome] of campi) {
++        form.elements[nome].value = salvata[nome];
++      }
++      nodo("salvato").textContent = "Modifiche salvate.";
++    },
++    ricarica,
++  });
++  return form;
++}
++
++/** Collega a un pulsante un'operazione sulla persona, previa conferma. */
++function suClic(pulsante, { domanda, etichetta, azione, dopo = ricarica }) {
++  pulsante.addEventListener("click", async () => {
++    if (await conferma(domanda(), etichetta)) {
++      await invia({ pulsante, avviso: nodo("errore-azioni"), azione, ricarica: dopo });
++    }
++  });
++}
++
++suClic(nodo("disattiva"), {
++  domanda: () =>
++    `Disattivare ${nomeCompleto()}? Le prenotazioni aperte saranno annullate.`,
++  etichetta: "Disattiva",
++  azione: () => richiesta("POST", `${url}/disattiva`),
++});
++suClic(nodo("riattiva"), {
++  domanda: () => `Riattivare ${nomeCompleto()}?`,
++  etichetta: "Riattiva",
++  azione: () => richiesta("POST", `${url}/riattiva`),
++});
++
++let eliminata = false;
++suClic(nodo("elimina"), {
++  domanda: () => `Eliminare definitivamente ${nomeCompleto()}?`,
++  etichetta: "Elimina",
++  azione: async () => {
++    await richiesta("DELETE", url);
++    eliminata = true;
++    // `replace`: tornando indietro non si riapre la scheda di una persona eliminata.
++    location.replace("/persone");
++  },
++  dopo: () => (eliminata ? null : ricarica()),
++});
++
++async function avvia() {
++  const scheda = await richiesta("GET", url);
++  storico = tabellaPaginata(nodo("storico"), {
++    url: `${url}/prestiti`,
++    colonne: [
++      { titolo: "Attrezzatura", valore: (prestito) => prestito.attrezzatura },
++      { titolo: "Copia", valore: (prestito) => prestito.codice_inventario },
++      { titolo: "Inizio", valore: (prestito) => formattaData(prestito.data_inizio) },
++      { titolo: "Scadenza", valore: (prestito) => formattaData(prestito.scadenza) },
++      { titolo: "Restituzione", valore: (prestito) => formattaData(prestito.data_restituzione) },
++      { titolo: "Giorni di ritardo", valore: (prestito) => String(prestito.giorni_ritardo) },
++      { titolo: "Esito", valore: (prestito) => ESITI[prestito.esito] ?? prestito.esito },
++    ],
++  });
++  mostra(scheda);
++  nodo("anagrafica").append(creaFormAnagrafica());
++  nodo("scheda").hidden = false;
++}
++
++avvia().catch((errore) => mostraErrore(nodo("errore"), errore));
+diff --git a/app/static/js/persone.js b/app/static/js/persone.js
+new file mode 100644
+index 0000000..9aca682
+--- /dev/null
++++ b/app/static/js/persone.js
+@@ -0,0 +1,55 @@
++// Anagrafica delle persone: ricerca, filtro e creazione (RF-006).
++
++import { richiesta } from "./api.js";
++import { elemento } from "./dom.js";
++import { creaForm } from "./form.js";
++import { tabellaPaginata } from "./tabella.js";
++
++const filtri = document.getElementById("filtri");
++
++function indirizzo() {
++  // Un filtro vuoto non si invia: `attiva=` non è un valore valido.
++  const parametri = [...new FormData(filtri)].filter(([, valore]) => valore !== "");
++  return `/api/persone?${new URLSearchParams(parametri)}`;
++}
++
++const tabella = tabellaPaginata(document.getElementById("elenco"), {
++  url: indirizzo(),
++  colonne: [
++    { titolo: "Cognome", valore: (persona) => persona.cognome },
++    { titolo: "Nome", valore: (persona) => persona.nome },
++    { titolo: "Email", valore: (persona) => persona.email },
++    { titolo: "Stato", valore: (persona) => (persona.attiva ? "Attiva" : "Disattivata") },
++    {
++      titolo: "Scheda",
++      valore: (persona) =>
++        elemento(
++          "a",
++          {
++            href: `/persone/${persona.id}`,
++            "aria-label": `Apri la scheda di ${persona.nome} ${persona.cognome}`,
++          },
++          "Apri",
++        ),
++    },
++  ],
++});
++
++filtri.addEventListener("submit", (evento) => {
++  evento.preventDefault();
++  tabella.vai(indirizzo());
++});
++filtri.elements.attiva.addEventListener("change", () => tabella.vai(indirizzo()));
++
++document.getElementById("nuova").append(
++  creaForm({
++    campi: [
++      { nome: "nome", etichetta: "Nome" },
++      { nome: "cognome", etichetta: "Cognome" },
++      { nome: "email", etichetta: "Email" },
++    ],
++    etichettaInvio: "Crea persona",
++    suInvio: (valori) => richiesta("POST", "/api/persone", valori),
++    ricarica: tabella.ricarica,
++  }),
++);
+diff --git a/app/static/pagine/persona.html b/app/static/pagine/persona.html
+new file mode 100644
+index 0000000..22ebfa3
+--- /dev/null
++++ b/app/static/pagine/persona.html
+@@ -0,0 +1,50 @@
++<!doctype html>
++<html lang="it">
++<head>
++  <meta charset="utf-8">
++  <meta name="viewport" content="width=device-width, initial-scale=1">
++  <title>Scheda persona — Prestito attrezzature</title>
++  <link rel="stylesheet" href="/static/login/base.css">
++  <link rel="stylesheet" href="/static/comune.css">
++  <script type="module" src="/static/js/layout.js"></script>
++  <script type="module" src="/static/js/persona.js"></script>
++</head>
++<body>
++  <main>
++    <p><a href="/persone">Torna alle persone</a></p>
++    <h1 id="titolo">Scheda persona</h1>
++    <div id="errore" role="alert"></div>
++    <div id="scheda" hidden>
++      <p id="stato"></p>
++      <div class="azioni-scheda">
++        <button type="button" id="disattiva" hidden>Disattiva</button>
++        <button type="button" id="riattiva" hidden>Riattiva</button>
++        <button type="button" id="elimina">Elimina</button>
++      </div>
++      <div id="errore-azioni" role="alert"></div>
++      <section aria-labelledby="titolo-anagrafica">
++        <h2 id="titolo-anagrafica">Anagrafica</h2>
++        <div id="anagrafica"></div>
++        <p id="salvato" role="status"></p>
++      </section>
++      <section aria-labelledby="titolo-idoneita">
++        <h2 id="titolo-idoneita">Idoneità al prestito</h2>
++        <div id="idoneita"></div>
++      </section>
++      <section aria-labelledby="titolo-attivi">
++        <h2 id="titolo-attivi">Prestiti attivi</h2>
++        <div id="attivi"></div>
++      </section>
++      <section aria-labelledby="titolo-prenotazioni">
++        <h2 id="titolo-prenotazioni">Prenotazioni aperte</h2>
++        <div id="errore-prenotazioni" role="alert"></div>
++        <div id="prenotazioni"></div>
++      </section>
++      <section aria-labelledby="titolo-storico">
++        <h2 id="titolo-storico">Storico prestiti</h2>
++        <div id="storico"></div>
++      </section>
++    </div>
++  </main>
++</body>
++</html>
+diff --git a/app/static/pagine/persone.html b/app/static/pagine/persone.html
+index 14c6c7f..8650bff 100644
+--- a/app/static/pagine/persone.html
++++ b/app/static/pagine/persone.html
+@@ -7,10 +7,30 @@
+   <link rel="stylesheet" href="/static/login/base.css">
+   <link rel="stylesheet" href="/static/comune.css">
+   <script type="module" src="/static/js/layout.js"></script>
++  <script type="module" src="/static/js/persone.js"></script>
+ </head>
+ <body>
+   <main>
+     <h1>Persone</h1>
++    <section>
++      <h2>Nuova persona</h2>
++      <div id="nuova"></div>
++    </section>
++    <section>
++      <h2>Anagrafica</h2>
++      <!-- Senza `autocomplete="off"`, tornando indietro il browser ripristina i filtri ma non l'elenco. -->
++      <form id="filtri" class="filtri" role="search" autocomplete="off">
++        <label>Cerca <input type="search" name="q" maxlength="200" placeholder="Nome, cognome o email"></label>
++        <label for="filtro-stato">Stato</label>
++        <select id="filtro-stato" name="attiva">
++          <option value="">Tutte</option>
++          <option value="true">Attive</option>
++          <option value="false">Disattivate</option>
++        </select>
++        <button type="submit">Cerca</button>
++      </form>
++      <div id="elenco"></div>
++    </section>
+   </main>
+ </body>
+ </html>
+diff --git a/tests/test_task_020.py b/tests/test_task_020.py
+new file mode 100644
+index 0000000..6f16472
+--- /dev/null
++++ b/tests/test_task_020.py
+@@ -0,0 +1,314 @@
++"""Test di accettazione del task-020: interfaccia delle persone."""
++
++from datetime import UTC, datetime
++
++from playwright.sync_api import Page, expect
++
++from tests.test_task_018 import entra
++
++
++def giorno(clock, mese: int, numero: int) -> None:
++    clock.imposta(datetime(2026, mese, numero, 12, tzinfo=UTC))
++
++
++class Api:
++    """Prepara i dati, e simula modifiche altrui, con la sessione del browser."""
++
++    def __init__(self, page: Page, server: str) -> None:
++        self.page = page
++        self.server = server
++        self.accedi()
++
++    def accedi(self) -> None:
++        """Da ripetere dopo aver spostato il clock: la sessione è scaduta."""
++        entra(self.page, self.server)
++        sessione = self.page.request.get(f"{self.server}/api/auth/session").json()
++        self.csrf = sessione["csrf_token"]
++
++    def post(self, percorso: str, dati: dict | None = None) -> dict:
++        risposta = self.page.request.post(
++            f"{self.server}/api/{percorso}",
++            headers={"X-CSRF-Token": self.csrf},
++            data=dati,
++        )
++        assert risposta.ok, risposta.text()
++        return risposta.json()
++
++    def persona(self, nome: str, cognome: str) -> int:
++        email = f"{nome}.{cognome}@example.org".lower()
++        return self.post("persone", {"nome": nome, "cognome": cognome, "email": email})["id"]
++
++    def attrezzatura(self, nome: str, *codici: str) -> tuple[int, list[int]]:
++        attrezzatura = self.post("attrezzature", {"codice": nome, "nome": nome})["id"]
++        copie = [
++            self.post(f"attrezzature/{attrezzatura}/copie", {"codice_inventario": codice})["id"]
++            for codice in codici
++        ]
++        return attrezzatura, copie
++
++    def prestito(self, persona: int, copia: int) -> int:
++        return self.post("prestiti", {"persona_id": persona, "copia_id": copia})["id"]
++
++    def restituisci(self, prestito: int) -> None:
++        self.post(f"prestiti/{prestito}/restituzione")
++
++    def prenota(self, persona: int, attrezzatura: int) -> int:
++        dati = {"persona_id": persona, "attrezzatura_id": attrezzatura}
++        return self.post("prenotazioni", dati)["id"]
++
++
++def sezione(page: Page, titolo: str):
++    return page.get_by_role("region", name=titolo)
++
++
++def conferma(page: Page, pulsante: str) -> None:
++    page.get_by_role("button", name=pulsante, exact=True).click()
++    page.get_by_role("dialog").get_by_role("button", name=pulsante, exact=True).click()
++
++
++def compila(page: Page, nome: str, cognome: str, email: str) -> None:
++    page.get_by_label("Nome", exact=True).fill(nome)
++    page.get_by_label("Cognome", exact=True).fill(cognome)
++    page.get_by_label("Email", exact=True).fill(email)
++
++
++def test_creazione_ricerca_e_modifica_di_una_persona(page, server):
++    api = Api(page, server)
++    neri = api.persona("Luca", "Neri")
++    api.post(f"persone/{neri}/disattiva")
++    page.get_by_role("link", name="Persone").click()
++    righe = page.locator("tbody tr")
++    expect(righe).to_have_count(1)
++
++    # Creazione: gli errori del server sono mostrati, poi l'elenco si aggiorna.
++    crea = page.get_by_role("button", name="Crea persona")
++    crea.click()
++    expect(page.get_by_role("alert").filter(has_text="email")).to_be_visible()
++    compila(page, "Anna", "Verdi", "anna.verdi@example.org")
++    crea.click()
++    expect(righe).to_have_count(2)
++    expect(page.get_by_label("Cognome", exact=True)).to_have_value("")
++    compila(page, "Altra", "Persona", "ANNA.VERDI@example.org")
++    crea.click()
++    expect(page.get_by_text("Esiste già una persona con questa email.")).to_be_visible()
++    expect(righe).to_have_count(2)
++
++    # Ricerca per nome e cognome o email, e filtro sullo stato.
++    cerca = page.get_by_label("Cerca")
++    invio = page.get_by_role("button", name="Cerca", exact=True)
++    for testo, cognome in [("anna ver", "Verdi"), ("luca.neri@", "Neri")]:
++        cerca.fill(testo)
++        invio.click()
++        expect(righe).to_have_count(1)
++        expect(righe).to_contain_text(cognome)
++    cerca.fill("nessuno")
++    invio.click()
++    expect(page.get_by_text("Nessun risultato.")).to_be_visible()
++    cerca.fill("")
++    invio.click()
++    expect(righe).to_have_count(2)
++    stato = page.get_by_label("Stato", exact=True)
++    stato.select_option(label="Attive")
++    expect(righe).to_have_count(1)
++    expect(righe).to_contain_text("Verdi")
++    stato.select_option(label="Disattivate")
++    expect(righe).to_have_count(1)
++    expect(righe).to_contain_text("Neri")
++    stato.select_option(label="Tutte")
++    expect(righe).to_have_count(2)
++
++    # Modifica dalla scheda.
++    page.get_by_role("link", name="Apri la scheda di Anna Verdi").click()
++    titolo = page.get_by_role("heading", level=1)
++    expect(titolo).to_have_text("Anna Verdi")
++    expect(page.get_by_label("Email", exact=True)).to_have_value("anna.verdi@example.org")
++    salva = page.get_by_role("button", name="Salva modifiche")
++
++    # Con un errore quanto digitato resta nel form.
++    compila(page, "Anna", "Verdi Sala", "luca.neri@example.org")
++    salva.click()
++    expect(page.get_by_text("Esiste già una persona con questa email.")).to_be_visible()
++    expect(page.get_by_label("Cognome", exact=True)).to_have_value("Verdi Sala")
++    expect(titolo).to_have_text("Anna Verdi")
++
++    compila(page, "Anna", "  Verdi Sala ", "anna.sala@example.org")
++    salva.click()
++    expect(page.get_by_text("Modifiche salvate.")).to_be_visible()
++    expect(titolo).to_have_text("Anna Verdi Sala")
++    expect(page.get_by_label("Cognome", exact=True)).to_have_value("Verdi Sala")
++    page.reload()
++    expect(titolo).to_have_text("Anna Verdi Sala")
++    expect(page.get_by_label("Email", exact=True)).to_have_value("anna.sala@example.org")
++
++
++def test_tornando_indietro_filtri_ed_elenco_coincidono(page, server):
++    api = Api(page, server)
++    api.persona("Anna", "Verdi")
++    neri = api.persona("Luca", "Neri")
++    api.post(f"persone/{neri}/disattiva")
++    page.goto(f"{server}/persone")
++    righe = page.locator("tbody tr")
++    page.get_by_label("Cerca").fill("anna")
++    page.get_by_label("Stato", exact=True).select_option(label="Attive")
++    expect(righe).to_have_count(1)
++
++    page.get_by_role("link", name="Apri la scheda di Anna Verdi").click()
++    expect(page.get_by_role("heading", level=1)).to_have_text("Anna Verdi")
++    page.go_back()
++    expect(righe).to_have_count(2)
++    expect(page.get_by_label("Cerca")).to_have_value("")
++    expect(page.get_by_label("Stato", exact=True)).to_have_value("")
++
++
++def test_la_scheda_mostra_non_idoneita_prestiti_scaduti_e_storico(page, server, clock):
++    giorno(clock, 11, 2)
++    api = Api(page, server)
++    sara = api.persona("Sara", "Galli")
++    altra = api.persona("Paolo", "Riva")
++    _, [vecchia, ripetuta] = api.attrezzatura("Tablet", "OLD-1", "TAB-1")
++    api.restituisci(api.prestito(sara, vecchia))
++    # Con il precedente e quello in ritardo lo storico supera i 50 di una pagina.
++    giorno(clock, 11, 3)
++    api.accedi()
++    for _ in range(49):
++        api.restituisci(api.prestito(sara, ripetuta))
++
++    giorno(clock, 12, 1)
++    api.accedi()
++    _, copie = api.attrezzatura("Proiettore", "PRJ-1", "PRJ-2", "PRJ-3")
++    in_ritardo = api.prestito(sara, copie[0])
++    api.prestito(sara, copie[1])  # scade il 15/12 e resta attivo
++    giorno(clock, 12, 12)
++    api.accedi()
++    api.prestito(sara, copie[2])
++    giorno(clock, 12, 22)
++    api.accedi()
++    api.restituisci(in_ritardo)  # 7 giorni di ritardo: blocco fino al 29/12
++
++    giorno(clock, 12, 24)
++    api.accedi()
++    fotocamera, [copia_foto] = api.attrezzatura("Fotocamera", "CAM-1")
++    api.prestito(altra, copia_foto)
++    api.prenota(sara, fotocamera)
++    microfono, [copia_microfono] = api.attrezzatura("Microfono", "MIC-1")
++    prestito_microfono = api.prestito(altra, copia_microfono)
++    prenotazione_microfono = api.prenota(sara, microfono)
++    api.restituisci(prestito_microfono)  # copia riservata a Sara fino al 26/12
++
++    page.goto(f"{server}/persone/{sara}")
++
++    idoneita = sezione(page, "Idoneità al prestito")
++    expect(idoneita).to_contain_text("Non idonea a nuovi prestiti")
++    expect(idoneita.get_by_role("listitem")).to_have_text(
++        ["Ha un prestito scaduto", "Persona bloccata fino al 29/12/2026"]
++    )
++
++    attivi = sezione(page, "Prestiti attivi").locator("tbody tr")
++    expect(attivi).to_have_count(2)
++    expect(attivi.nth(0).get_by_role("cell")).to_have_text(
++        ["Proiettore", "PRJ-2", "01/12/2026", "15/12/2026", "No", "Scaduto da 9 giorni"]
++    )
++    expect(attivi.nth(1).get_by_role("cell")).to_have_text(
++        ["Proiettore", "PRJ-3", "12/12/2026", "26/12/2026", "No", "In corso"]
++    )
++
++    prenotazioni = sezione(page, "Prenotazioni aperte")
++    righe = prenotazioni.locator("tbody tr")
++    expect(righe).to_have_count(2)
++    expect(righe.nth(0).get_by_role("cell")).to_contain_text(
++        ["Fotocamera", "In attesa", "1", "—"]
++    )
++    expect(righe.nth(1).get_by_role("cell")).to_contain_text(
++        ["Microfono", "Riservata", "—", "26/12/2026"]
++    )
++
++    storico = sezione(page, "Storico prestiti")
++    voci = storico.locator("tbody tr")
++    expect(voci).to_have_count(50)
++    expect(voci.first.get_by_role("cell")).to_have_text(
++        ["Proiettore", "PRJ-1", "01/12/2026", "15/12/2026", "22/12/2026", "7", "Regolare"]
++    )
++    expect(storico).to_contain_text("Pagina 1 di 2 (51 in totale)")
++    storico.get_by_role("button", name="Successiva").click()
++    expect(voci).to_have_count(1)
++    expect(voci).to_contain_text("OLD-1")
++
++    # Annullamento: senza conferma non succede nulla.
++    righe.nth(0).get_by_role("button", name="Annulla prenotazione").click()
++    page.get_by_role("dialog").get_by_role("button", name="Annulla", exact=True).click()
++    expect(righe).to_have_count(2)
++    righe.nth(0).get_by_role("button", name="Annulla prenotazione").click()
++    page.get_by_role("dialog").get_by_role("button", name="Annulla prenotazione").click()
++    expect(righe).to_have_count(1)
++    expect(righe).to_contain_text("Microfono")
++
++    # Annullata da un'altra parte: errore e dati ricaricati.
++    api.post(f"prenotazioni/{prenotazione_microfono}/annulla")
++    righe.get_by_role("button", name="Annulla prenotazione").click()
++    page.get_by_role("dialog").get_by_role("button", name="Annulla prenotazione").click()
++    expect(prenotazioni.get_by_role("alert")).to_contain_text("non è aperta")
++    expect(prenotazioni).to_contain_text("Nessuna prenotazione aperta.")
++
++
++def test_disattivazione_riattivazione_ed_eliminazione_con_errori(page, server):
++    api = Api(page, server)
++    anna = api.persona("Anna", "Verdi")
++    altra = api.persona("Paolo", "Riva")
++    nuova = api.persona("Luca", "Neri")
++    _, [copia] = api.attrezzatura("Proiettore", "PRJ-1")
++    fotocamera, [copia_foto] = api.attrezzatura("Fotocamera", "CAM-1")
++    prestito = api.prestito(anna, copia)
++    api.prestito(altra, copia_foto)
++    api.prenota(anna, fotocamera)
++
++    page.goto(f"{server}/persone/{anna}")
++    disattiva = page.get_by_role("button", name="Disattiva", exact=True)
++    riattiva = page.get_by_role("button", name="Riattiva", exact=True)
++    prenotazioni = sezione(page, "Prenotazioni aperte")
++    expect(page.get_by_text("Stato: attiva")).to_be_visible()
++    expect(sezione(page, "Idoneità al prestito")).to_contain_text("Idonea a nuovi prestiti.")
++    expect(riattiva).to_be_hidden()
++
++    conferma(page, "Disattiva")
++    expect(page.get_by_text("ha prestiti attivi e non può essere disattivata")).to_be_visible()
++    conferma(page, "Elimina")
++    expect(page.get_by_text("non può essere eliminata")).to_be_visible()
++    expect(page).to_have_url(f"{server}/persone/{anna}")
++
++    # La scheda è già aperta: si aggiorna dopo l'operazione riuscita.
++    api.restituisci(prestito)
++    conferma(page, "Disattiva")
++    expect(page.get_by_text("Stato: disattivata")).to_be_visible()
++    expect(page.get_by_text("non può essere")).to_have_count(0)
++    expect(prenotazioni).to_contain_text("Nessuna prenotazione aperta.")
++    expect(sezione(page, "Idoneità al prestito")).to_contain_text("Persona disattivata")
++    expect(sezione(page, "Storico prestiti")).to_contain_text("PRJ-1")
++    expect(disattiva).to_be_hidden()
++
++    api.post(f"persone/{anna}/riattiva")
++    conferma(page, "Riattiva")
++    expect(page.get_by_text("La persona è già attiva.")).to_be_visible()
++    expect(page.get_by_text("Stato: attiva")).to_be_visible()
++
++    api.post(f"persone/{anna}/disattiva")
++    conferma(page, "Disattiva")
++    expect(page.get_by_text("La persona è già disattivata.")).to_be_visible()
++    expect(page.get_by_text("Stato: disattivata")).to_be_visible()
++
++    conferma(page, "Riattiva")
++    expect(page.get_by_text("Stato: attiva")).to_be_visible()
++    expect(sezione(page, "Idoneità al prestito")).to_contain_text("Idonea a nuovi prestiti.")
++
++    # Senza prestiti né prenotazioni l'eliminazione riesce, solo se confermata.
++    page.goto(f"{server}/persone/{nuova}")
++    page.get_by_role("button", name="Elimina").click()
++    page.get_by_role("dialog").get_by_role("button", name="Annulla").click()
++    expect(page.get_by_role("heading", level=1)).to_have_text("Luca Neri")
++    conferma(page, "Elimina")
++    expect(page).to_have_url(f"{server}/persone")
++    expect(page.get_by_role("cell", name="Verdi", exact=True)).to_be_visible()
++    expect(page.get_by_role("cell", name="Neri", exact=True)).to_have_count(0)
++
++    page.goto(f"{server}/persone/{nuova}")
++    expect(page.get_by_role("alert").filter(has_text="Persona non trovata.")).to_be_visible()
++    expect(page.get_by_role("button", name="Elimina")).to_be_hidden()

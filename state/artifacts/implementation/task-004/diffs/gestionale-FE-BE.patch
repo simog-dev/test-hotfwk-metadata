@@ -1,0 +1,1047 @@
+diff --git a/README.md b/README.md
+index 3c8e825..f3d27ee 100644
+--- a/README.md
++++ b/README.md
+@@ -14,3 +14,8 @@ Avvio (le variabili di configurazione sono descritte nella specifica, §1.5):
+ ADMIN_USERNAME=admin ADMIN_PASSWORD_FILE=/percorso/password \
+     uvicorn --factory app.main:create_app
+ ```
++
++Ogni rotta richiede la sessione senza bisogno di dichiararlo (`app/protezione.py`);
++sono pubblici solo `POST /api/auth/login`, `/login` e i file in `app/static/login/`.
++Nei test, la fixture `client_autenticato` (o `autentica(client)`) in `tests/conftest.py`
++fornisce un client già autenticato.
+diff --git a/app/errors.py b/app/errors.py
+index 99066d9..b8b1e0d 100644
+--- a/app/errors.py
++++ b/app/errors.py
+@@ -10,6 +10,7 @@ from fastapi.responses import JSONResponse
+ from starlette.exceptions import HTTPException
+ 
+ from app.domain.errors import Conflitto, ErroreDominio, NonTrovato, RegolaViolata
++from app.services.autenticazione import CredenzialiNonValide, TroppiTentativi
+ 
+ _STATI_DOMINIO = {NonTrovato: 404, Conflitto: 409, RegolaViolata: 422}
+ 
+@@ -30,6 +31,9 @@ _MOTIVI = {
+     "string_type": "Deve essere una stringa",
+     "string_too_short": "Lunghezza minima: {min_length}",
+     "string_too_long": "Lunghezza massima: {max_length}",
++    # Gli stessi vincoli su `SecretStr` producono tipi senza prefisso.
++    "too_short": "Lunghezza minima: {min_length}",
++    "too_long": "Lunghezza massima: {max_length}",
+     "string_pattern_mismatch": "Formato non valido",
+     "int_type": "Deve essere un numero intero",
+     "int_parsing": "Deve essere un numero intero",
+@@ -57,11 +61,13 @@ def register_error_handlers(app: FastAPI) -> None:
+     app.add_exception_handler(RequestValidationError, _errore_validazione)
+     app.add_exception_handler(DatabaseOccupato, _database_occupato)
+     app.add_exception_handler(HTTPException, _errore_http)
++    app.add_exception_handler(CredenzialiNonValide, _credenziali_non_valide)
++    app.add_exception_handler(TroppiTentativi, _troppi_tentativi)
+     # Starlette risponde con questo gestore e poi rilancia: la traccia va nei log.
+     app.add_exception_handler(Exception, _errore_interno)
+ 
+ 
+-def _risposta(
++def risposta_errore(
+     status: int,
+     code: str,
+     message: str,
+@@ -75,14 +81,16 @@ def _risposta(
+ 
+ 
+ def _validazione(details: list[dict]) -> JSONResponse:
+-    return _risposta(422, "VALIDAZIONE", "I dati della richiesta non sono validi.", details)
++    return risposta_errore(
++        422, "VALIDAZIONE", "I dati della richiesta non sono validi.", details
++    )
+ 
+ 
+ async def _errore_dominio(_request: Request, errore: ErroreDominio) -> JSONResponse:
+     status = next(
+         stato for tipo, stato in _STATI_DOMINIO.items() if isinstance(errore, tipo)
+     )
+-    return _risposta(status, errore.code, errore.message, errore.details)
++    return risposta_errore(status, errore.code, errore.message, errore.details)
+ 
+ 
+ async def _errore_validazione(
+@@ -102,7 +110,26 @@ def _dettaglio(voce: dict) -> dict[str, str]:
+ 
+ 
+ async def _database_occupato(_request: Request, _errore: DatabaseOccupato) -> JSONResponse:
+-    return _risposta(503, "DATABASE_OCCUPATO", "Il database è occupato. Riprovare.")
++    return risposta_errore(
++        503, "DATABASE_OCCUPATO", "Il database è occupato. Riprovare."
++    )
++
++
++async def _credenziali_non_valide(
++    _request: Request, _errore: CredenzialiNonValide
++) -> JSONResponse:
++    return risposta_errore(
++        401, "CREDENZIALI_NON_VALIDE", "Username o password non validi"
++    )
++
++
++async def _troppi_tentativi(_request: Request, errore: TroppiTentativi) -> JSONResponse:
++    return risposta_errore(
++        429,
++        "TROPPI_TENTATIVI",
++        "Troppi tentativi falliti. Riprovare più tardi.",
++        headers={"Retry-After": str(errore.secondi)},
++    )
+ 
+ 
+ async def _errore_http(_request: Request, errore: HTTPException) -> JSONResponse:
+@@ -113,8 +140,8 @@ async def _errore_http(_request: Request, errore: HTTPException) -> JSONResponse
+         404: ("NON_TROVATO", "Risorsa non trovata."),
+         405: ("METODO_NON_CONSENTITO", "Metodo non consentito."),
+     }.get(errore.status_code, ("ERRORE_HTTP", "Richiesta non accettata."))
+-    return _risposta(errore.status_code, code, message, headers=errore.headers)
++    return risposta_errore(errore.status_code, code, message, headers=errore.headers)
+ 
+ 
+ async def _errore_interno(_request: Request, _errore: Exception) -> JSONResponse:
+-    return _risposta(500, "ERRORE_INTERNO", "Si è verificato un errore interno.")
++    return risposta_errore(500, "ERRORE_INTERNO", "Si è verificato un errore interno.")
+diff --git a/app/main.py b/app/main.py
+index 22b322a..ac65703 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -2,15 +2,26 @@
+ 
+ import os
+ from contextlib import asynccontextmanager
++from datetime import timedelta
++from pathlib import Path
+ 
+ from fastapi import FastAPI
++from fastapi.responses import FileResponse
++from fastapi.staticfiles import StaticFiles
+ 
+ from app.clock import Clock
+ from app.config import Settings, load_settings
+ from app.db import create_db_engine, init_schema
+ from app.errors import register_error_handlers
++from app.protezione import Protezione
++from app.routers import auth
++from app.services.autenticazione import Autenticazione, Sessioni
+ from app.services.riserve import allinea
+ 
++_STATIC = Path(__file__).parent / "static"
++# Unici file accessibili senza sessione, oltre alla pagina `/login`.
++_STATIC_LOGIN = _STATIC / "login"
++
+ 
+ def create_app(settings: Settings | None = None, clock: Clock | None = None) -> FastAPI:
+     """Crea l'applicazione; senza argomenti usa l'ambiente e l'orologio di sistema."""
+@@ -33,5 +44,26 @@ def create_app(settings: Settings | None = None, clock: Clock | None = None) ->
+     app.state.settings = settings
+     app.state.clock = clock
+     app.state.allineamento = allinea
++    app.state.autenticazione = Autenticazione(settings, clock)
++    app.state.sessioni = Sessioni(
++        clock,
++        inattivita=timedelta(minutes=settings.session_idle_minutes),
++        durata_massima=timedelta(hours=settings.session_max_hours),
++    )
+     register_error_handlers(app)
++    app.add_middleware(
++        Protezione,
++        percorsi_pubblici=[
++            "/login",
++            *(f"/static/login/{file.name}" for file in _STATIC_LOGIN.iterdir()),
++        ],
++    )
++    app.include_router(auth.router_login)
++    app.include_router(auth.router)
++    app.add_api_route("/login", _pagina_login, methods=["GET", "HEAD"])
++    app.mount("/static", StaticFiles(directory=_STATIC), name="static")
+     return app
++
++
++def _pagina_login() -> FileResponse:
++    return FileResponse(_STATIC_LOGIN / "index.html")
+diff --git a/app/protezione.py b/app/protezione.py
+new file mode 100644
+index 0000000..a02f944
+--- /dev/null
++++ b/app/protezione.py
+@@ -0,0 +1,76 @@
++"""Protezione predefinita di API, pagine e risorse (specifica §2.10, BR-03).
++
++Tutto richiede una sessione, salvo quanto è elencato come pubblico: una rotta
++nuova è protetta senza doverlo dichiarare. La sessione corrente è disponibile
++agli endpoint in `request.state.sessione`.
++"""
++
++import secrets
++from collections.abc import Collection
++
++from starlette.requests import HTTPConnection
++from starlette.responses import RedirectResponse
++from starlette.types import ASGIApp, Receive, Scope, Send
++
++from app.errors import risposta_errore
++
++COOKIE_SESSIONE = "session"
++HEADER_CSRF = "X-CSRF-Token"
++PERCORSO_LOGIN = "/api/auth/login"
++
++_METODI_SICURI = ("GET", "HEAD", "OPTIONS")
++
++
++class Protezione:
++    """Middleware ASGI.
++
++    `percorsi_pubblici` sono confrontati per intero e non per prefisso, così che
++    `..` nel percorso non possa raggiungere file protetti.
++    """
++
++    def __init__(self, app: ASGIApp, percorsi_pubblici: Collection[str]) -> None:
++        self.app = app
++        self.percorsi_pubblici = frozenset(percorsi_pubblici)
++
++    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
++        if scope["type"] == "lifespan":
++            await self.app(scope, receive, send)
++        elif scope["type"] != "http":
++            # Non esistono WebSocket: si rifiutano invece di lasciarli scoperti.
++            await send({"type": "websocket.close", "code": 1008})
++        elif self._pubblica(scope["method"], scope["path"]):
++            await self.app(scope, receive, send)
++        else:
++            await self._proteggi(scope, receive, send)
++
++    def _pubblica(self, metodo: str, path: str) -> bool:
++        if path == PERCORSO_LOGIN:
++            return metodo == "POST"
++        return metodo in ("GET", "HEAD") and path in self.percorsi_pubblici
++
++    async def _proteggi(self, scope: Scope, receive: Receive, send: Send) -> None:
++        richiesta = HTTPConnection(scope)
++        sessioni = scope["app"].state.sessioni
++        token = richiesta.cookies.get(COOKIE_SESSIONE)
++        sessione = sessioni.trova(token) if token else None
++
++        if sessione is None:
++            path = scope["path"]
++            if path == "/api" or path.startswith("/api/"):
++                risposta = risposta_errore(
++                    401, "NON_AUTENTICATO", "Sessione assente o scaduta."
++                )
++            else:
++                risposta = RedirectResponse("/login", status_code=303)
++        elif scope["method"] not in _METODI_SICURI and not secrets.compare_digest(
++            richiesta.headers.get(HEADER_CSRF, "").encode(), sessione.csrf_token.encode()
++        ):
++            risposta = risposta_errore(
++                403, "CSRF_NON_VALIDO", "Token CSRF assente o errato."
++            )
++        else:
++            sessioni.registra_attivita(sessione)
++            richiesta.state.sessione = sessione
++            risposta = self.app
++
++        await risposta(scope, receive, send)
+diff --git a/app/routers/auth.py b/app/routers/auth.py
+new file mode 100644
+index 0000000..f8cf582
+--- /dev/null
++++ b/app/routers/auth.py
+@@ -0,0 +1,74 @@
++"""Endpoint di autenticazione (specifica §2.2)."""
++
++from collections.abc import Callable
++from typing import Annotated
++
++from fastapi import APIRouter, Request, Response
++from fastapi.routing import APIRoute
++from pydantic import Field, SecretStr
++
++from app.errors import risposta_errore
++from app.protezione import COOKIE_SESSIONE, PERCORSO_LOGIN
++from app.schemas import Schema, SenzaStrip
++
++
++class _SoloJson(APIRoute):
++    """Risponde 415 prima che FastAPI legga il corpo."""
++
++    def get_route_handler(self) -> Callable:
++        gestore = super().get_route_handler()
++
++        async def solo_json(request: Request) -> Response:
++            tipo = request.headers.get("content-type", "").split(";")[0]
++            if tipo.strip().lower() != "application/json":
++                return risposta_errore(
++                    415, "TIPO_NON_SUPPORTATO", "È accettato solo application/json."
++                )
++            return await gestore(request)
++
++        return solo_json
++
++
++class Credenziali(Schema):
++    username: str = Field(min_length=1, max_length=100)
++    password: Annotated[SecretStr, SenzaStrip] = Field(min_length=1, max_length=200)
++
++
++router = APIRouter()
++router_login = APIRouter(route_class=_SoloJson)
++
++
++def _attributi_cookie(request: Request) -> dict:
++    return {
++        "path": "/",
++        "httponly": True,
++        "samesite": "strict",
++        "secure": request.app.state.settings.cookie_secure,
++    }
++
++
++@router_login.post(PERCORSO_LOGIN)
++def login(credenziali: Credenziali, request: Request, response: Response):
++    state = request.app.state
++    username = state.autenticazione.verifica(
++        credenziali.username, credenziali.password.get_secret_value()
++    )
++    token, sessione = state.sessioni.crea(username)
++    response.set_cookie(COOKIE_SESSIONE, token, **_attributi_cookie(request))
++    return {"username": username, "csrf_token": sessione.csrf_token}
++
++
++@router.post("/api/auth/logout", status_code=204)
++def logout(request: Request, response: Response):
++    request.app.state.sessioni.elimina(request.cookies[COOKIE_SESSIONE])
++    response.delete_cookie(COOKIE_SESSIONE, **_attributi_cookie(request))
++
++
++@router.get("/api/auth/session")
++def sessione_corrente(request: Request):
++    sessione = request.state.sessione
++    return {
++        "username": sessione.username,
++        "csrf_token": sessione.csrf_token,
++        "oggi": request.app.state.clock.oggi(),
++    }
+diff --git a/app/services/autenticazione.py b/app/services/autenticazione.py
+new file mode 100644
+index 0000000..5e93d40
+--- /dev/null
++++ b/app/services/autenticazione.py
+@@ -0,0 +1,141 @@
++"""Credenziali, sessioni e limite dei tentativi di login (BR-01, BR-02).
++
++Tutto lo stato è in memoria: l'applicazione ha un solo processo (specifica §1.3).
++"""
++
++import math
++import secrets
++import threading
++from dataclasses import dataclass, field
++from datetime import datetime, timedelta
++
++from argon2 import PasswordHasher
++from argon2.exceptions import VerifyMismatchError
++
++from app.clock import Clock
++from app.config import Settings
++
++TOKEN_BYTES = 32
++FALLIMENTI_MASSIMI = 5
++FINESTRA_FALLIMENTI = timedelta(minutes=5)
++DURATA_BLOCCO = timedelta(minutes=5)
++
++
++class CredenzialiNonValide(Exception):
++    """Username o password errati."""
++
++
++class TroppiTentativi(Exception):
++    """Login bloccato per troppi fallimenti consecutivi."""
++
++    def __init__(self, secondi: int) -> None:
++        super().__init__(secondi)
++        self.secondi = secondi
++
++
++@dataclass(kw_only=True)
++class Sessione:
++    username: str
++    csrf_token: str = field(repr=False)
++    creata_il: datetime
++    ultima_attivita: datetime
++
++
++class Sessioni:
++    """Sessioni lato server, indicizzate per token."""
++
++    def __init__(self, clock: Clock, inattivita: timedelta, durata_massima: timedelta) -> None:
++        self._clock = clock
++        self._inattivita = inattivita
++        self._durata_massima = durata_massima
++        self._sessioni: dict[str, Sessione] = {}
++        self._lock = threading.Lock()
++
++    def crea(self, username: str) -> tuple[str, Sessione]:
++        token = secrets.token_urlsafe(TOKEN_BYTES)
++        adesso = self._clock.adesso()
++        sessione = Sessione(
++            username=username,
++            csrf_token=secrets.token_urlsafe(TOKEN_BYTES),
++            creata_il=adesso,
++            ultima_attivita=adesso,
++        )
++        with self._lock:
++            # Le sessioni abbandonate non si accumulano.
++            for vecchio, altra in list(self._sessioni.items()):
++                if self._scaduta(altra, adesso):
++                    del self._sessioni[vecchio]
++            self._sessioni[token] = sessione
++        return token, sessione
++
++    def trova(self, token: str) -> Sessione | None:
++        """La sessione ancora valida; non ne prolunga la durata."""
++        with self._lock:
++            sessione = self._sessioni.get(token)
++            if sessione is not None and self._scaduta(sessione, self._clock.adesso()):
++                del self._sessioni[token]
++                return None
++            return sessione
++
++    def registra_attivita(self, sessione: Sessione) -> None:
++        sessione.ultima_attivita = self._clock.adesso()
++
++    def elimina(self, token: str) -> None:
++        with self._lock:
++            self._sessioni.pop(token, None)
++
++    def _scaduta(self, sessione: Sessione, adesso: datetime) -> bool:
++        return (
++            adesso - sessione.ultima_attivita >= self._inattivita
++            or adesso - sessione.creata_il >= self._durata_massima
++        )
++
++
++class Autenticazione:
++    """Verifica le credenziali dell'amministratore applicando BR-02."""
++
++    def __init__(self, settings: Settings, clock: Clock) -> None:
++        self._clock = clock
++        self._username = settings.admin_username
++        self._hasher = PasswordHasher()  # Argon2id
++        self._hash = self._hasher.hash(settings.admin_password.get_secret_value())
++        self._fallimenti: list[datetime] = []
++        self._bloccato_fino_a: datetime | None = None
++        self._lock = threading.Lock()
++
++    def verifica(self, username: str, password: str) -> str:
++        """Restituisce lo username autenticato oppure solleva un'eccezione."""
++        # Il lock copre anche la verifica: tentativi paralleli non aggirano il limite.
++        with self._lock:
++            adesso = self._clock.adesso()
++            if self._bloccato_fino_a is not None and adesso < self._bloccato_fino_a:
++                residuo = self._bloccato_fino_a - adesso
++                raise TroppiTentativi(math.ceil(residuo.total_seconds()))
++            if not self._corrette(username, password):
++                self._registra_fallimento(adesso)
++                raise CredenzialiNonValide
++            self._fallimenti.clear()
++            return self._username
++
++    def _corrette(self, username: str, password: str) -> bool:
++        # La password si verifica sempre: i tempi non rivelano quale dato è errato.
++        try:
++            # `surrogatepass`: il JSON ammette surrogati isolati, da rifiutare senza errori.
++            self._hasher.verify(self._hash, password.encode("utf-8", "surrogatepass"))
++            password_corretta = True
++        except VerifyMismatchError:
++            password_corretta = False
++        username_corretto = secrets.compare_digest(
++            username.encode("utf-8", "surrogatepass"),
++            self._username.encode("utf-8", "surrogatepass"),
++        )
++        return password_corretta and username_corretto
++
++    def _registra_fallimento(self, adesso: datetime) -> None:
++        self._fallimenti = [
++            istante for istante in self._fallimenti if adesso - istante <= FINESTRA_FALLIMENTI
++        ]
++        self._fallimenti.append(adesso)
++        if len(self._fallimenti) >= FALLIMENTI_MASSIMI:
++            self._bloccato_fino_a = adesso + DURATA_BLOCCO
++            self._fallimenti.clear()
+diff --git a/app/static/.gitkeep b/app/static/.gitkeep
+deleted file mode 100644
+index e69de29..0000000
+diff --git a/app/static/login/index.html b/app/static/login/index.html
+new file mode 100644
+index 0000000..fdfdcba
+--- /dev/null
++++ b/app/static/login/index.html
+@@ -0,0 +1,20 @@
++<!doctype html>
++<html lang="it">
++<head>
++  <meta charset="utf-8">
++  <meta name="viewport" content="width=device-width, initial-scale=1">
++  <title>Accesso — Prestito attrezzature</title>
++  <script src="/static/login/login.js" defer></script>
++</head>
++<body>
++  <main>
++    <h1>Accesso</h1>
++    <form id="accesso" method="post">
++      <p><label>Username <input name="username" maxlength="100" autocomplete="username" required></label></p>
++      <p><label>Password <input name="password" type="password" maxlength="200" autocomplete="current-password" required></label></p>
++      <p><button type="submit">Entra</button></p>
++    </form>
++    <p id="errore" role="alert"></p>
++  </main>
++</body>
++</html>
+diff --git a/app/static/login/login.js b/app/static/login/login.js
+new file mode 100644
+index 0000000..210e226
+--- /dev/null
++++ b/app/static/login/login.js
+@@ -0,0 +1,27 @@
++const modulo = document.getElementById("accesso");
++const errore = document.getElementById("errore");
++
++modulo.addEventListener("submit", async (evento) => {
++  evento.preventDefault();
++  const pulsante = modulo.querySelector("button");
++  pulsante.disabled = true;
++  errore.textContent = "";
++  try {
++    const risposta = await fetch("/api/auth/login", {
++      method: "POST",
++      headers: { "Content-Type": "application/json" },
++      body: JSON.stringify({
++        username: modulo.elements.username.value,
++        password: modulo.elements.password.value,
++      }),
++    });
++    if (risposta.ok) {
++      location.assign("/");
++      return;
++    }
++    errore.textContent = (await risposta.json()).error.message;
++  } catch {
++    errore.textContent = "Accesso non riuscito. Riprovare.";
++  }
++  pulsante.disabled = false;
++});
+diff --git a/tests/conftest.py b/tests/conftest.py
+index bdcb497..717486d 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -1,4 +1,10 @@
++from datetime import UTC, datetime
++
+ import pytest
++from fastapi.testclient import TestClient
++
++from app.clock import FakeClock
++from app.main import create_app
+ 
+ CONFIG_VARIABLES = (
+     "ADMIN_USERNAME",
+@@ -24,3 +30,31 @@ def ambiente_pulito(monkeypatch):
+ def credenziali(monkeypatch):
+     monkeypatch.setenv("ADMIN_USERNAME", "admin")
+     monkeypatch.setenv("ADMIN_PASSWORD", "una-password-lunga")
++
++
++@pytest.fixture
++def clock():
++    return FakeClock(datetime(2026, 12, 24, 12, tzinfo=UTC))
++
++
++@pytest.fixture
++def app(monkeypatch, credenziali, clock, tmp_path):
++    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "app.db"))
++    return create_app(clock=clock)
++
++
++def autentica(client, username="admin", password="una-password-lunga"):
++    """Esegue il login: il client invia poi il cookie di sessione e il token CSRF."""
++    risposta = client.post(
++        "/api/auth/login", json={"username": username, "password": password}
++    )
++    assert risposta.status_code == 200
++    client.headers["X-CSRF-Token"] = risposta.json()["csrf_token"]
++    return client
++
++
++@pytest.fixture
++def client_autenticato(app):
++    """Client già autenticato sull'app della fixture `app`, ridefinibile nei test."""
++    with TestClient(app) as client:
++        yield autentica(client)
+diff --git a/tests/test_task_001.py b/tests/test_task_001.py
+index c6047d3..f9e6c53 100644
+--- a/tests/test_task_001.py
++++ b/tests/test_task_001.py
+@@ -5,7 +5,6 @@ from datetime import UTC, date, datetime
+ from zoneinfo import ZoneInfo
+ 
+ import pytest
+-from fastapi.testclient import TestClient
+ 
+ from app.clock import FakeClock
+ from app.config import ConfigError
+@@ -69,7 +68,5 @@ def test_oggi_usa_il_fuso_applicativo():
+ 
+ 
+ @pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json"])
+-def test_documentazione_non_esposta(credenziali, path):
+-    client = TestClient(create_app())
+-
+-    assert client.get(path).status_code == 404
++def test_documentazione_non_esposta(client_autenticato, path):
++    assert client_autenticato.get(path).status_code == 404
+diff --git a/tests/test_task_003.py b/tests/test_task_003.py
+index fdd06a0..12719b8 100644
+--- a/tests/test_task_003.py
++++ b/tests/test_task_003.py
+@@ -20,6 +20,7 @@ from app.models import Attrezzatura
+ from app.pagination import Pagina, ParametriPagina, impagina
+ from app.schemas import Schema, SenzaStrip
+ from app.uow import UnitaDiLavoro
++from tests.conftest import autentica
+ 
+ 
+ class Corpo(Schema):
+@@ -94,7 +95,7 @@ def app(monkeypatch, credenziali, tmp_path):
+ @pytest.fixture
+ def client(app):
+     with TestClient(app, raise_server_exceptions=False) as client:
+-        yield client
++        yield autentica(client)
+ 
+ 
+ def codici(app):
+diff --git a/tests/test_task_004.py b/tests/test_task_004.py
+new file mode 100644
+index 0000000..7c0b948
+--- /dev/null
++++ b/tests/test_task_004.py
+@@ -0,0 +1,394 @@
++"""Test di accettazione del task-004: autenticazione, sessioni, CSRF e protezione."""
++
++import json
++import logging
++import threading
++import time
++from datetime import timedelta
++
++import httpx
++import pytest
++import uvicorn
++from fastapi.testclient import TestClient
++
++from app.main import create_app
++from tests.conftest import autentica
++
++PASSWORD = "una-password-lunga"
++
++
++@pytest.fixture
++def app(app):
++    @app.api_route("/api/prova", methods=["GET", "POST", "PUT", "DELETE"])
++    def prova():
++        return {"ok": True}
++
++    @app.get("/api/prova-guasta")
++    def guasta():
++        raise RuntimeError("guasto")
++
++    return app
++
++
++@pytest.fixture
++def client(app):
++    with TestClient(app, follow_redirects=False, raise_server_exceptions=False) as client:
++        yield client
++
++
++def login(client, username="admin", password=PASSWORD):
++    return client.post(
++        "/api/auth/login", json={"username": username, "password": password}
++    )
++
++
++def codice(risposta):
++    return risposta.json()["error"]["code"]
++
++
++def attributi_cookie(risposta):
++    valore, *attributi = risposta.headers["set-cookie"].split("; ")
++    return valore, {attributo.lower() for attributo in attributi}
++
++
++def test_login_corretto(client):
++    risposta = login(client)
++
++    assert risposta.status_code == 200
++    assert risposta.json().keys() == {"username", "csrf_token"}
++    assert risposta.json()["username"] == "admin"
++    assert risposta.json()["csrf_token"]
++    valore, attributi = attributi_cookie(risposta)
++    nome, token = valore.split("=", 1)
++    assert nome == "session"
++    assert len(token) >= 22  # almeno 128 bit in base64
++    assert attributi == {"httponly", "samesite=strict", "path=/"}
++    assert client.get("/api/auth/session").json() == {
++        "username": "admin",
++        "csrf_token": risposta.json()["csrf_token"],
++        "oggi": "2026-12-24",
++    }
++
++
++def test_token_nuovo_a_ogni_login(client):
++    primo = login(client)
++    secondo = login(client)
++
++    assert attributi_cookie(primo)[0] != attributi_cookie(secondo)[0]
++    assert primo.json()["csrf_token"] != secondo.json()["csrf_token"]
++
++
++def test_cookie_secure_se_configurato(monkeypatch, app, clock):
++    monkeypatch.setenv("COOKIE_SECURE", "true")
++    with TestClient(create_app(clock=clock)) as client:
++        assert "secure" in attributi_cookie(login(client))[1]
++
++
++@pytest.mark.parametrize(
++    ("username", "password"),
++    [
++        ("admin", "errata"),
++        ("altro", PASSWORD),
++        ("Admin", PASSWORD),
++        ("admin", f" {PASSWORD} "),
++        ("admin", "\ud800"),
++    ],
++)
++def test_credenziali_errate_stessa_risposta(client, username, password):
++    # Corpo scritto a mano: httpx non codifica i surrogati isolati.
++    risposta = client.post(
++        "/api/auth/login",
++        content=json.dumps({"username": username, "password": password}),
++        headers={"Content-Type": "application/json"},
++    )
++
++    assert risposta.status_code == 401
++    assert risposta.json() == {
++        "error": {
++            "code": "CREDENZIALI_NON_VALIDE",
++            "message": "Username o password non validi",
++        }
++    }
++    assert "set-cookie" not in risposta.headers
++
++
++@pytest.mark.parametrize(
++    "tipo", [None, "text/plain", "application/x-www-form-urlencoded", "application/ld+json"]
++)
++def test_login_solo_json(client, tipo):
++    risposta = client.post(
++        "/api/auth/login",
++        content=json.dumps({"username": "admin", "password": PASSWORD}),
++        headers={"Content-Type": tipo} if tipo else {},
++    )
++
++    assert risposta.status_code == 415
++    assert codice(risposta) == "TIPO_NON_SUPPORTATO"
++
++
++@pytest.mark.parametrize(
++    ("username", "password", "campo"),
++    [
++        ("", PASSWORD, "username"),
++        ("a" * 101, PASSWORD, "username"),
++        ("admin", "", "password"),
++        ("admin", "a" * 201, "password"),
++    ],
++)
++def test_limiti_dei_campi(client, username, password, campo):
++    risposta = login(client, username, password)
++
++    assert risposta.status_code == 422
++    assert [d["campo"] for d in risposta.json()["error"]["details"]] == [campo]
++
++
++@pytest.mark.parametrize("password", [" con spazi ", "   "])
++def test_password_non_privata_degli_spazi(monkeypatch, app, clock, password):
++    monkeypatch.setenv("ADMIN_PASSWORD", password)
++    with TestClient(create_app(clock=clock)) as client:
++        assert login(client, password=password).status_code == 200
++
++
++def test_scadenza_per_inattivita(client, clock):
++    autentica(client)
++
++    # Ogni richiesta azzera l'inattività.
++    for _ in range(2):
++        clock.avanza(timedelta(minutes=30, seconds=-1))
++        assert client.get("/api/prova").status_code == 200
++    clock.avanza(timedelta(minutes=30))
++
++    risposta = client.get("/api/prova")
++    assert risposta.status_code == 401
++    assert codice(risposta) == "NON_AUTENTICATO"
++
++
++def test_durata_massima_con_attivita_continua(client, clock):
++    autentica(client)
++
++    for _ in range(23):  # 7 ore e 40 minuti
++        clock.avanza(timedelta(minutes=20))
++        assert client.get("/api/prova").status_code == 200
++    clock.avanza(timedelta(minutes=20, seconds=-1))
++    assert client.get("/api/prova").status_code == 200
++    clock.avanza(timedelta(seconds=1))
++
++    assert client.get("/api/prova").status_code == 401
++
++
++def fallisci(client, volte):
++    for _ in range(volte):
++        assert login(client, password="errata").status_code == 401
++
++
++def rifiutato(risposta, secondi):
++    assert risposta.status_code == 429
++    assert codice(risposta) == "TROPPI_TENTATIVI"
++    assert risposta.headers["retry-after"] == str(secondi)
++
++
++def test_blocco_dopo_cinque_fallimenti(client, clock):
++    for _ in range(5):
++        fallisci(client, 1)
++        clock.avanza(timedelta(minutes=1))
++    # Trascorso un minuto dal quinto fallimento: ne restano quattro.
++    rifiutato(login(client), 240)
++    clock.avanza(timedelta(minutes=2))
++    rifiutato(login(client, password="errata"), 120)
++    clock.avanza(timedelta(minutes=2, seconds=-0.5))
++    rifiutato(login(client), 1)
++    clock.avanza(timedelta(seconds=0.5))
++
++    # I tentativi rifiutati non hanno prolungato il blocco.
++    assert login(client).status_code == 200
++
++
++def test_dopo_il_blocco_il_contatore_riparte(client, clock):
++    fallisci(client, 5)
++    rifiutato(login(client), 300)
++    clock.avanza(timedelta(minutes=5))
++
++    fallisci(client, 5)
++    rifiutato(login(client), 300)
++
++
++def test_il_successo_azzera_il_contatore(client):
++    fallisci(client, 4)
++    assert login(client).status_code == 200
++    fallisci(client, 4)
++    assert login(client).status_code == 200
++
++
++def test_fallimenti_oltre_la_finestra_non_contano(client, clock):
++    fallisci(client, 4)
++    clock.avanza(timedelta(minutes=5, seconds=1))
++    fallisci(client, 1)
++
++    assert login(client).status_code == 200
++
++
++def test_contatore_unico_per_l_applicazione(app, client):
++    fallisci(client, 5)
++
++    rifiutato(login(TestClient(app), username="altro"), 300)
++
++
++def test_logout_invalida_il_vecchio_cookie(client):
++    autentica(client)
++    token = client.cookies["session"]
++
++    risposta = client.post("/api/auth/logout")
++
++    assert risposta.status_code == 204
++    valore, attributi = attributi_cookie(risposta)
++    assert valore == 'session=""'
++    assert {"max-age=0", "path=/"} <= attributi
++    client.cookies.set("session", token)
++    assert client.get("/api/auth/session").status_code == 401
++    assert client.get("/api/prova").status_code == 401
++
++
++@pytest.mark.parametrize("token", [None, "", "errato", "è".encode("latin-1")])
++@pytest.mark.parametrize(
++    ("metodo", "path"),
++    [
++        ("POST", "/api/prova"),
++        ("PUT", "/api/prova"),
++        ("DELETE", "/api/prova"),
++        ("POST", "/api/auth/logout"),
++    ],
++)
++def test_csrf_assente_o_errato(client, metodo, path, token):
++    login(client)
++
++    risposta = client.request(
++        metodo, path, headers={} if token is None else {"X-CSRF-Token": token}
++    )
++
++    assert risposta.status_code == 403
++    assert codice(risposta) == "CSRF_NON_VALIDO"
++    assert client.get("/api/prova").status_code == 200  # la sessione resta
++
++
++def test_csrf_di_un_altra_sessione(client):
++    vecchio = login(client).json()["csrf_token"]
++    login(client)
++
++    risposta = client.post("/api/prova", headers={"X-CSRF-Token": vecchio})
++
++    assert risposta.status_code == 403
++
++
++def test_client_autenticato(client_autenticato):
++    for metodo in ("GET", "POST", "PUT", "DELETE"):
++        assert client_autenticato.request(metodo, "/api/prova").status_code == 200
++
++
++@pytest.mark.parametrize(
++    ("metodo", "path"),
++    [
++        ("GET", "/api/prova"),
++        ("POST", "/api/prova"),
++        ("GET", "/api/inesistente"),
++        ("GET", "/api/auth/session"),
++        ("GET", "/api/auth/login"),
++        ("POST", "/api/auth/logout"),
++    ],
++)
++def test_api_richiede_la_sessione(client, metodo, path):
++    for cookie in (None, "inventato"):
++        if cookie:
++            client.cookies.set("session", cookie)
++
++        risposta = client.request(metodo, path)
++
++        assert risposta.status_code == 401
++        assert codice(risposta) == "NON_AUTENTICATO"
++
++
++@pytest.mark.parametrize(
++    "path",
++    [
++        "/",
++        "/prestiti",
++        "/inesistente",
++        "/docs",
++        "/login/",
++        "/static/app.js",
++        "/static/login/inesistente.js",
++        "/static/login/%2e%2e/app.js",
++    ],
++)
++def test_pagine_protette(client, path):
++    risposta = client.get(path)
++
++    assert risposta.status_code == 303
++    assert risposta.headers["location"] == "/login"
++
++
++@pytest.mark.parametrize("path", ["/login", "/static/login/login.js"])
++def test_login_e_sue_risorse_sono_pubblici(client, path):
++    assert client.get(path).status_code == 200
++    autentica(client)
++    assert client.get(path).status_code == 200
++
++
++def test_pagina_inesistente_con_sessione(client):
++    autentica(client)
++
++    assert client.get("/inesistente").status_code == 404
++    assert client.get("/static/inesistente.js").status_code == 404
++
++
++@pytest.fixture
++def server(app):
++    """Uvicorn reale: con `TestClient` mancano il log degli accessi e le tracce."""
++    server = uvicorn.Server(uvicorn.Config(app, port=0, log_config=None))
++    thread = threading.Thread(target=server.run)
++    thread.start()
++    try:
++        while not server.started:
++            assert thread.is_alive(), "uvicorn non si è avviato"
++            time.sleep(0.01)
++        porta = server.servers[0].sockets[0].getsockname()[1]
++        yield f"http://127.0.0.1:{porta}"
++    finally:
++        server.should_exit = True
++        thread.join()
++
++
++def test_password_e_token_assenti_dai_log(caplog, capfd, request):
++    caplog.set_level(logging.DEBUG)
++    url = request.getfixturevalue("server")
++
++    with httpx.Client(base_url=url, trust_env=False) as client:
++        login(client, password="password-sbagliata")
++        login(client, password="x" * 201)
++        csrf = login(client).json()["csrf_token"]
++        token = client.cookies["session"]
++        client.get("/api/auth/session")
++        client.post("/api/prova")
++        client.post("/api/prova", headers={"X-CSRF-Token": csrf})
++        # Dopo un'eccezione uvicorn chiude la connessione: il client non deve riusarla.
++        guasta = client.get("/api/prova-guasta", headers={"Connection": "close"})
++        assert guasta.status_code == 500
++        client.post("/api/auth/logout", headers={"X-CSRF-Token": csrf})
++        client.get("/api/prova")
++
++    uscita = capfd.readouterr()
++    formatter = logging.Formatter()
++    # Esclusi i log del client di prova, che riportano le intestazioni ricevute.
++    log = "\n".join(
++        [uscita.out, uscita.err]
++        + [
++            formatter.format(record)  # include la traccia delle eccezioni
++            for fase in ("setup", "call")
++            for record in caplog.get_records(fase)
++            if not record.name.startswith(("httpx", "httpcore"))
++        ]
++    )
++    # La cattura è attiva: ci sono il log degli accessi e la traccia dell'errore.
++    assert '"GET /api/auth/session HTTP/1.1" 200' in log
++    assert "RuntimeError: guasto" in log
++    for segreto in (PASSWORD, "password-sbagliata", "x" * 201, token, csrf):
++        assert segreto not in log
+diff --git a/tests/test_task_006.py b/tests/test_task_006.py
+index 82db735..4181238 100644
+--- a/tests/test_task_006.py
++++ b/tests/test_task_006.py
+@@ -33,6 +33,7 @@ from app.models import (
+ from app.services import riserve
+ from app.services.riserve import EffettoRitiro, EsitoRitiro
+ from app.uow import UnitaDiLavoro
++from tests.conftest import autentica
+ 
+ _progressivo = count(1)
+ 
+@@ -420,6 +421,7 @@ def test_un_rifiuto_dopo_la_scadenza_lascia_salvato_l_allineamento(
+     app.include_router(router)
+ 
+     with TestClient(app) as client:
++        autentica(client)
+         with Session(app.state.engine) as session, session.begin():
+             base = attrezzatura(session)
+             unica = copia(session, base)

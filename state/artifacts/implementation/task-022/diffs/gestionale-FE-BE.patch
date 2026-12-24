@@ -1,0 +1,164 @@
+diff --git a/app/static/js/importa.js b/app/static/js/importa.js
+new file mode 100644
+index 0000000..88b05af
+--- /dev/null
++++ b/app/static/js/importa.js
+@@ -0,0 +1,53 @@
++// Importazione del catalogo da CSV (RF-005).
++
++import { ErroreApi, richiesta } from "./api.js";
++import { elemento } from "./dom.js";
++import { invia } from "./invio.js";
++
++// Decisi dallo stato HTTP: valgono anche se a rispondere è un proxy, senza il formato delle API.
++const MESSAGGI = {
++  413: "Il file è troppo grande: la dimensione massima è 5 MB.",
++  415: "Tipo di contenuto non supportato: selezionare un file CSV e riprovare.",
++};
++
++const CONTEGGI = [
++  ["attrezzature_create", "Attrezzature create"],
++  ["copie_create", "Copie create"],
++  ["riserve_assegnate", "Riserve assegnate"],
++];
++
++const form = document.getElementById("importazione");
++const esito = document.getElementById("esito");
++
++async function importa() {
++  esito.replaceChildren(elemento("p", {}, "Importazione in corso…"));
++  let conteggi;
++  try {
++    conteggi = await richiesta("POST", "/api/importazioni/catalogo", new FormData(form));
++  } catch (errore) {
++    esito.replaceChildren();
++    // Un file rifiutato va corretto e scelto di nuovo: il browser non invia
++    // un file modificato dopo la selezione.
++    if (errore.status === 413 || errore.status === 422) {
++      form.reset();
++    }
++    const message = MESSAGGI[errore.status];
++    throw message ? new ErroreApi(errore.status, { message }) : errore;
++  }
++  // Evita di reinviare per sbaglio un file già importato.
++  form.reset();
++  const voci = CONTEGGI.flatMap(([chiave, titolo]) => [
++    elemento("dt", {}, titolo),
++    elemento("dd", {}, String(conteggi[chiave])),
++  ]);
++  esito.replaceChildren(elemento("h2", {}, "Importazione completata"), elemento("dl", {}, ...voci));
++}
++
++form.addEventListener("submit", (evento) => {
++  evento.preventDefault();
++  invia({
++    pulsante: form.querySelector("button"),
++    avviso: document.getElementById("errori"),
++    azione: importa,
++  });
++});
+diff --git a/app/static/pagine/importa.html b/app/static/pagine/importa.html
+index 3b9b255..acfb14e 100644
+--- a/app/static/pagine/importa.html
++++ b/app/static/pagine/importa.html
+@@ -7,10 +7,19 @@
+   <link rel="stylesheet" href="/static/login/base.css">
+   <link rel="stylesheet" href="/static/comune.css">
+   <script type="module" src="/static/js/layout.js"></script>
++  <script type="module" src="/static/js/importa.js"></script>
+ </head>
+ <body>
+   <main>
+     <h1>Importazione</h1>
++    <p>File CSV in UTF-8, al massimo 5 MB e 5.000 righe di dati, con intestazione
++      <code>codice_attrezzatura,nome,descrizione,codice_inventario</code>.</p>
++    <form id="importazione">
++      <label class="campo">File CSV <input type="file" name="file" accept=".csv,text/csv" required></label>
++      <button type="submit">Importa</button>
++    </form>
++    <div id="errori" role="alert"></div>
++    <div id="esito" role="status"></div>
+   </main>
+ </body>
+ </html>
+diff --git a/tests/test_task_022.py b/tests/test_task_022.py
+new file mode 100644
+index 0000000..9a56ed2
+--- /dev/null
++++ b/tests/test_task_022.py
+@@ -0,0 +1,75 @@
++"""Test di accettazione del task-022: interfaccia dell'importazione CSV."""
++
++from playwright.sync_api import Page, expect
++
++from tests.test_task_018 import entra
++
++INTESTAZIONE = "codice_attrezzatura,nome,descrizione,codice_inventario\n"
++
++
++def importa(page: Page, contenuto: str) -> None:
++    file = {"name": "catalogo.csv", "mimeType": "text/csv", "buffer": contenuto.encode()}
++    page.get_by_label("File CSV").set_input_files(file)
++    page.get_by_role("button", name="Importa").click()
++
++
++def apri_importazione(page: Page, server: str) -> None:
++    entra(page, server)
++    page.goto(f"{server}/importa")
++
++
++def test_un_importazione_valida_mostra_i_conteggi(page, server):
++    apri_importazione(page, server)
++
++    importa(
++        page,
++        INTESTAZIONE
++        + "TAB-01,Tablet,Schermo 10,INV-1\n"
++        + "TAB-01,Tablet,Schermo 10,INV-2\n"
++        + "PRJ-01,Proiettore,Full HD,INV-3\n",
++    )
++
++    esito = page.get_by_role("status")
++    expect(esito.get_by_role("heading")).to_have_text("Importazione completata")
++    expect(esito.get_by_role("term")).to_have_text(
++        ["Attrezzature create", "Copie create", "Riserve assegnate"]
++    )
++    expect(esito.get_by_role("definition")).to_have_text(["2", "3", "0"])
++
++
++def test_un_file_con_errori_mostra_tutte_le_righe_errate(page, server):
++    apri_importazione(page, server)
++
++    importa(
++        page,
++        INTESTAZIONE
++        + "TAB-01,Tablet,Schermo,INV-1\n"
++        + "TAB-01,Tablet,Schermo,INV-1\n"
++        + "PRJ-01,,Full HD,INV-2\n"
++        + "CAM-01,Fotocamera,Reflex\n",
++    )
++
++    avviso = page.get_by_role("alert").filter(has_text="Importazione annullata")
++    expect(avviso.get_by_role("listitem")).to_have_text(
++        [
++            "Riga 3, codice_inventario: Codice inventario ripetuto nel file (riga 2)",
++            "Riga 4, nome: Campo obbligatorio mancante",
++            "Riga 5, riga: Numero di campi errato: 3 invece di 4",
++        ]
++    )
++    expect(page.get_by_role("status")).to_be_empty()
++
++
++def test_un_file_troppo_grande_mostra_il_messaggio_di_errore(page, server):
++    apri_importazione(page, server)
++
++    # Ben oltre il limite: il server risponde prima di aver ricevuto tutto il file.
++    importa(page, INTESTAZIONE + "x" * (20 * 1024 * 1024))
++
++    expect(
++        page.get_by_text("Il file è troppo grande: la dimensione massima è 5 MB.")
++    ).to_be_visible()
++    expect(page.get_by_role("status")).to_be_empty()
++    expect(page.get_by_role("button", name="Importa")).to_be_enabled()
++    # Il file ridotto va scelto di nuovo: reinviarlo dalla vecchia selezione fallirebbe.
++    expect(page.get_by_label("File CSV")).to_have_value("")

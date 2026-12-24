@@ -1,0 +1,427 @@
+diff --git a/.gitignore b/.gitignore
+new file mode 100644
+index 0000000..9db2bb3
+--- /dev/null
++++ b/.gitignore
+@@ -0,0 +1,5 @@
++.venv/
++__pycache__/
++.pytest_cache/
++*.egg-info/
++build/
+diff --git a/README.md b/README.md
+new file mode 100644
+index 0000000..3c8e825
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1,16 @@
++# Gestionale prestito attrezzature
++
++Richiede Python 3.12.
++
++```sh
++python3.12 -m venv .venv && . .venv/bin/activate
++pip install -e ".[test]"
++pytest
++```
++
++Avvio (le variabili di configurazione sono descritte nella specifica, §1.5):
++
++```sh
++ADMIN_USERNAME=admin ADMIN_PASSWORD_FILE=/percorso/password \
++    uvicorn --factory app.main:create_app
++```
+diff --git a/app/__init__.py b/app/__init__.py
+new file mode 100644
+index 0000000..5a0ddca
+--- /dev/null
++++ b/app/__init__.py
+@@ -0,0 +1 @@
++"""Gestionale prestito attrezzature."""
+diff --git a/app/clock.py b/app/clock.py
+new file mode 100644
+index 0000000..70aa14f
+--- /dev/null
++++ b/app/clock.py
+@@ -0,0 +1,49 @@
++"""Unica fonte di "oggi" e "adesso" per l'applicazione.
++
++Nessun altro modulo deve chiamare `date.today()` o `datetime.now()`.
++"""
++
++from datetime import UTC, date, datetime, timedelta, timezone
++from zoneinfo import ZoneInfo
++
++
++class Clock:
++    """Orologio di sistema espresso nel fuso applicativo."""
++
++    def __init__(self, tz: ZoneInfo) -> None:
++        self.tz = tz
++
++    def adesso(self) -> datetime:
++        """Istante corrente con l'offset del fuso applicativo.
++
++        L'offset è fisso: con un `ZoneInfo` Python sottrarrebbe l'ora di parete,
++        sbagliando le durate a cavallo del cambio dell'ora legale.
++        """
++        local = self._utc_now().astimezone(self.tz)
++        return local.replace(tzinfo=timezone(local.utcoffset()))
++
++    def oggi(self) -> date:
++        """Data corrente nel fuso applicativo."""
++        return self.adesso().date()
++
++    def _utc_now(self) -> datetime:
++        return datetime.now(UTC)
++
++
++class FakeClock(Clock):
++    """Clock fermo a un istante scelto, spostabile dai test."""
++
++    def __init__(self, istante: datetime, tz: ZoneInfo = ZoneInfo("Europe/Rome")) -> None:
++        super().__init__(tz)
++        self.imposta(istante)
++
++    def imposta(self, istante: datetime) -> None:
++        if istante.utcoffset() is None:
++            raise ValueError("L'istante deve avere un fuso orario.")
++        self._istante = istante.astimezone(UTC)
++
++    def avanza(self, durata: timedelta) -> None:
++        self._istante += durata
++
++    def _utc_now(self) -> datetime:
++        return self._istante
+diff --git a/app/config.py b/app/config.py
+new file mode 100644
+index 0000000..bd7e157
+--- /dev/null
++++ b/app/config.py
+@@ -0,0 +1,106 @@
++"""Configurazione letta dalle variabili d'ambiente (specifica §1.5).
++
++I messaggi d'errore sulle credenziali nominano la variabile ma non ne riportano
++il valore né il percorso indicato nelle varianti `_FILE`, che potrebbero
++contenere la password.
++"""
++
++from collections.abc import Mapping
++from dataclasses import dataclass
++from pathlib import Path
++from zoneinfo import ZoneInfo, available_timezones
++
++from pydantic import SecretStr
++
++DEFAULT_TIMEZONE = "Europe/Rome"
++DEFAULT_DATABASE_PATH = Path("/data/app.db")
++DEFAULT_SESSION_IDLE_MINUTES = 30
++DEFAULT_SESSION_MAX_HOURS = 8
++
++
++class ConfigError(Exception):
++    """Configurazione non valida: l'applicazione non deve avviarsi."""
++
++
++@dataclass(frozen=True, kw_only=True)
++class Settings:
++    admin_username: str
++    admin_password: SecretStr
++    timezone: ZoneInfo = ZoneInfo(DEFAULT_TIMEZONE)
++    cookie_secure: bool = False
++    session_idle_minutes: int = DEFAULT_SESSION_IDLE_MINUTES
++    session_max_hours: int = DEFAULT_SESSION_MAX_HOURS
++    database_path: Path = DEFAULT_DATABASE_PATH
++
++
++def load_settings(env: Mapping[str, str]) -> Settings:
++    """Costruisce la configurazione; una variabile facoltativa vuota vale il default."""
++    username = _read_credential(env, "ADMIN_USERNAME").strip()
++    if not username:
++        raise ConfigError("ADMIN_USERNAME è vuota.")
++
++    return Settings(
++        admin_username=username,
++        admin_password=SecretStr(_read_credential(env, "ADMIN_PASSWORD")),
++        timezone=_read_timezone(env),
++        cookie_secure=_read_bool(env, "COOKIE_SECURE", default=False),
++        session_idle_minutes=_read_positive_int(
++            env, "SESSION_IDLE_MINUTES", DEFAULT_SESSION_IDLE_MINUTES
++        ),
++        session_max_hours=_read_positive_int(
++            env, "SESSION_MAX_HOURS", DEFAULT_SESSION_MAX_HOURS
++        ),
++        database_path=Path(env.get("DATABASE_PATH") or DEFAULT_DATABASE_PATH),
++    )
++
++
++def _read_credential(env: Mapping[str, str], name: str) -> str:
++    file_name = f"{name}_FILE"
++    value = env.get(name, "")
++    path = env.get(file_name, "")
++
++    if value and path:
++        raise ConfigError(f"Impostare solo una tra {name} e {file_name}.")
++    if path:
++        try:
++            # L'a capo finale aggiunto da editor e `echo` non fa parte del valore.
++            value = Path(path).read_text(encoding="utf-8-sig").rstrip("\r\n")
++        except (OSError, ValueError):
++            raise ConfigError(
++                f"{file_name}: impossibile leggere il file come testo UTF-8."
++            ) from None
++        if not value:
++            raise ConfigError(f"{file_name} indica un file vuoto.")
++    if not value:
++        raise ConfigError(f"{name} (o {file_name}) è obbligatoria e non può essere vuota.")
++    return value
++
++
++def _read_timezone(env: Mapping[str, str]) -> ZoneInfo:
++    name = env.get("APP_TIMEZONE") or DEFAULT_TIMEZONE
++    # `localtime` e `Factory` possono esistere nel sistema ma non sono fusi IANA.
++    if name not in available_timezones() - {"localtime", "Factory"}:
++        raise ConfigError(f"APP_TIMEZONE non è un fuso orario IANA valido: {name!r}.")
++    return ZoneInfo(name)
++
++
++def _read_bool(env: Mapping[str, str], name: str, *, default: bool) -> bool:
++    value = env.get(name, "").strip().lower()
++    if not value:
++        return default
++    if value not in ("true", "false"):
++        raise ConfigError(f"{name} deve valere 'true' o 'false'.")
++    return value == "true"
++
++
++def _read_positive_int(env: Mapping[str, str], name: str, default: int) -> int:
++    value = env.get(name, "").strip()
++    if not value:
++        return default
++    try:
++        number = int(value)
++    except ValueError:
++        number = 0
++    if number <= 0:
++        raise ConfigError(f"{name} deve essere un intero positivo.")
++    return number
+diff --git a/app/db.py b/app/db.py
+new file mode 100644
+index 0000000..9881f51
+--- /dev/null
++++ b/app/db.py
+@@ -0,0 +1 @@
++"""Accesso al database."""
+diff --git a/app/domain/__init__.py b/app/domain/__init__.py
+new file mode 100644
+index 0000000..8704526
+--- /dev/null
++++ b/app/domain/__init__.py
+@@ -0,0 +1 @@
++"""Regole di dominio."""
+diff --git a/app/main.py b/app/main.py
+new file mode 100644
+index 0000000..bfae72f
+--- /dev/null
++++ b/app/main.py
+@@ -0,0 +1,21 @@
++"""Factory dell'applicazione: `uvicorn --factory app.main:create_app`."""
++
++import os
++
++from fastapi import FastAPI
++
++from app.clock import Clock
++from app.config import Settings, load_settings
++
++
++def create_app(settings: Settings | None = None, clock: Clock | None = None) -> FastAPI:
++    """Crea l'applicazione; senza argomenti usa l'ambiente e l'orologio di sistema."""
++    if settings is None:
++        settings = load_settings(os.environ)
++    if clock is None:
++        clock = Clock(settings.timezone)
++
++    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
++    app.state.settings = settings
++    app.state.clock = clock
++    return app
+diff --git a/app/models.py b/app/models.py
+new file mode 100644
+index 0000000..43352e5
+--- /dev/null
++++ b/app/models.py
+@@ -0,0 +1 @@
++"""Modelli SQLAlchemy."""
+diff --git a/app/routers/__init__.py b/app/routers/__init__.py
+new file mode 100644
+index 0000000..fc8bede
+--- /dev/null
++++ b/app/routers/__init__.py
+@@ -0,0 +1 @@
++"""Router API."""
+diff --git a/app/services/__init__.py b/app/services/__init__.py
+new file mode 100644
+index 0000000..2310795
+--- /dev/null
++++ b/app/services/__init__.py
+@@ -0,0 +1 @@
++"""Servizi di dominio."""
+diff --git a/app/static/.gitkeep b/app/static/.gitkeep
+new file mode 100644
+index 0000000..e69de29
+diff --git a/pyproject.toml b/pyproject.toml
+new file mode 100644
+index 0000000..8125bc0
+--- /dev/null
++++ b/pyproject.toml
+@@ -0,0 +1,33 @@
++[build-system]
++requires = ["setuptools>=69"]
++build-backend = "setuptools.build_meta"
++
++[project]
++name = "gestionale-prestito-attrezzature"
++version = "0.1.0"
++requires-python = ">=3.12,<3.13"
++dependencies = [
++    "argon2-cffi==25.1.0",
++    "fastapi==0.168.4",
++    "pydantic==2.14.4",
++    "python-multipart==0.0.37",
++    "sqlalchemy==2.1.10",
++    "tzdata==2026.6",
++    "uvicorn==0.58.0",
++]
++
++[project.optional-dependencies]
++test = [
++    "httpx==0.29.0",
++    "pytest==9.2.0",
++]
++
++[tool.setuptools.packages.find]
++include = ["app*"]
++
++[tool.setuptools.package-data]
++app = ["static/**/*"]
++
++[tool.pytest.ini_options]
++testpaths = ["tests"]
++pythonpath = ["."]
+diff --git a/tests/__init__.py b/tests/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/conftest.py b/tests/conftest.py
+new file mode 100644
+index 0000000..bdcb497
+--- /dev/null
++++ b/tests/conftest.py
+@@ -0,0 +1,26 @@
++import pytest
++
++CONFIG_VARIABLES = (
++    "ADMIN_USERNAME",
++    "ADMIN_USERNAME_FILE",
++    "ADMIN_PASSWORD",
++    "ADMIN_PASSWORD_FILE",
++    "APP_TIMEZONE",
++    "COOKIE_SECURE",
++    "SESSION_IDLE_MINUTES",
++    "SESSION_MAX_HOURS",
++    "DATABASE_PATH",
++)
++
++
++@pytest.fixture(autouse=True)
++def ambiente_pulito(monkeypatch):
++    """I test non dipendono dalle variabili presenti nella shell."""
++    for name in CONFIG_VARIABLES:
++        monkeypatch.delenv(name, raising=False)
++
++
++@pytest.fixture
++def credenziali(monkeypatch):
++    monkeypatch.setenv("ADMIN_USERNAME", "admin")
++    monkeypatch.setenv("ADMIN_PASSWORD", "una-password-lunga")
+diff --git a/tests/test_task_001.py b/tests/test_task_001.py
+new file mode 100644
+index 0000000..c6047d3
+--- /dev/null
++++ b/tests/test_task_001.py
+@@ -0,0 +1,75 @@
++"""Test di accettazione del task-001."""
++
++import traceback
++from datetime import UTC, date, datetime
++from zoneinfo import ZoneInfo
++
++import pytest
++from fastapi.testclient import TestClient
++
++from app.clock import FakeClock
++from app.config import ConfigError
++from app.main import create_app
++
++
++@pytest.mark.parametrize("variabile", ["ADMIN_USERNAME", "ADMIN_PASSWORD"])
++@pytest.mark.parametrize("valore", [None, ""], ids=["assente", "vuota"])
++def test_avvio_senza_credenziali_fallisce(monkeypatch, credenziali, variabile, valore):
++    if valore is None:
++        monkeypatch.delenv(variabile)
++    else:
++        monkeypatch.setenv(variabile, valore)
++
++    with pytest.raises(ConfigError, match=variabile):
++        create_app()
++
++
++def test_credenziali_lette_dalle_varianti_file(monkeypatch, tmp_path):
++    username_file = tmp_path / "username"
++    username_file.write_text("admin-da-file\n", encoding="utf-8")
++    password_file = tmp_path / "password"
++    password_file.write_text(" password con spazi \n", encoding="utf-8")
++    monkeypatch.setenv("ADMIN_USERNAME_FILE", str(username_file))
++    monkeypatch.setenv("ADMIN_PASSWORD_FILE", str(password_file))
++
++    settings = create_app().state.settings
++
++    assert settings.admin_username == "admin-da-file"
++    assert settings.admin_password.get_secret_value() == " password con spazi "
++
++
++def test_password_assente_da_repr_ed_errori(monkeypatch, credenziali, tmp_path):
++    settings = create_app().state.settings
++    assert "una-password-lunga" not in f"{settings!r} {settings}"
++
++    # Password indicata per errore al posto del percorso, poi file non UTF-8.
++    file_non_valido = tmp_path / "password"
++    file_non_valido.write_bytes(b"una-password-lunga\xff")
++    monkeypatch.delenv("ADMIN_PASSWORD")
++    for percorso in ("una-password-lunga", str(file_non_valido)):
++        monkeypatch.setenv("ADMIN_PASSWORD_FILE", percorso)
++        with pytest.raises(ConfigError, match="ADMIN_PASSWORD_FILE") as errore:
++            create_app()
++        traccia = "".join(traceback.format_exception(errore.value))
++        assert "una-password-lunga" not in traccia
++
++
++@pytest.mark.parametrize("fuso", ["Marte/Olympus", "+01:00", "Europe", "../etc/passwd"])
++def test_app_timezone_non_valido_fa_fallire_l_avvio(monkeypatch, credenziali, fuso):
++    monkeypatch.setenv("APP_TIMEZONE", fuso)
++
++    with pytest.raises(ConfigError, match="APP_TIMEZONE"):
++        create_app()
++
++
++def test_oggi_usa_il_fuso_applicativo():
++    clock = FakeClock(datetime(2026, 12, 31, 23, 30, tzinfo=UTC), ZoneInfo("Europe/Rome"))
++
++    assert clock.oggi() == date(2027, 1, 1)
++
++
++@pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json"])
++def test_documentazione_non_esposta(credenziali, path):
++    client = TestClient(create_app())
++
++    assert client.get(path).status_code == 404

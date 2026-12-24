@@ -1,0 +1,601 @@
+diff --git a/app/domain/coda.py b/app/domain/coda.py
+index fc995ef..6b01277 100644
+--- a/app/domain/coda.py
++++ b/app/domain/coda.py
+@@ -1,5 +1,7 @@
+ """Posizione nella coda delle prenotazioni (specifica §3.3, BR-17)."""
+ 
++from collections.abc import Collection
++
+ from sqlalchemy import func, select, tuple_
+ from sqlalchemy.orm import Session, aliased
+ 
+@@ -8,18 +10,26 @@ from app.models import Prenotazione, StatoPrenotazione
+ 
+ def posizione_in_coda(session: Session, prenotazione_id: int) -> int | None:
+     """Rango da 1 per `(creata_il, id)`; `None` se la prenotazione non è in attesa."""
++    return posizioni_in_coda(session, [prenotazione_id]).get(prenotazione_id)
++
++
++def posizioni_in_coda(
++    session: Session, prenotazione_ids: Collection[int]
++) -> dict[int, int]:
++    """Posizioni con una sola query; mancano le prenotazioni non in attesa."""
+     questa = aliased(Prenotazione)
+     altra = aliased(Prenotazione)
+-    # Conta chi la precede in coda, lei compresa.
++    # Conta chi precede ciascuna in coda, lei compresa.
+     query = (
+-        select(func.count())
++        select(questa.id, func.count())
+         .select_from(questa)
+         .join(altra, altra.attrezzatura_id == questa.attrezzatura_id)
+         .where(
+-            questa.id == prenotazione_id,
++            questa.id.in_(prenotazione_ids),
+             questa.stato == StatoPrenotazione.IN_ATTESA,
+             altra.stato == StatoPrenotazione.IN_ATTESA,
+             tuple_(altra.creata_il, altra.id) <= tuple_(questa.creata_il, questa.id),
+         )
++        .group_by(questa.id)
+     )
+-    return session.execute(query).scalar_one() or None
++    return dict(session.execute(query).all())
+diff --git a/app/domain/idoneita.py b/app/domain/idoneita.py
+index 9b39b8a..fb12513 100644
+--- a/app/domain/idoneita.py
++++ b/app/domain/idoneita.py
+@@ -26,6 +26,13 @@ class Motivo:
+     fino_al: date | None = None
+     """Valorizzato solo per `BLOCCATA`."""
+ 
++    def come_dict(self) -> dict[str, str]:
++        """Forma delle risposte API: `fino_al` compare solo se valorizzato."""
++        voce = {"motivo": str(self.motivo)}
++        if self.fino_al is not None:
++            voce["fino_al"] = self.fino_al.isoformat()
++        return voce
++
+ 
+ @dataclass(frozen=True)
+ class Idoneita:
+diff --git a/app/routers/persone.py b/app/routers/persone.py
+index a00e6ef..2876fea 100644
+--- a/app/routers/persone.py
++++ b/app/routers/persone.py
+@@ -1,8 +1,9 @@
+ """Endpoint delle persone (specifica §2.6)."""
+ 
++from datetime import date
+ from typing import Annotated
+ 
+-from fastapi import APIRouter, Path, Query, Response
++from fastapi import APIRouter, Path, Query, Request, Response
+ from pydantic import BaseModel, ConfigDict, Field
+ 
+ from app.pagination import Pagina, ParametriPagina, impagina
+@@ -47,6 +48,46 @@ class StatoPersona(BaseModel):
+     attiva: bool
+ 
+ 
++class IdoneitaLetta(BaseModel):
++    idonea: bool
++    # Dizionari: `fino_al` è presente solo per `BLOCCATA`.
++    motivi: list[dict[str, str]]
++
++
++class VocePrestito(BaseModel):
++    id: int
++    attrezzatura: str
++    codice_inventario: str
++    data_inizio: date
++    scadenza: date
++    rinnovato: bool
++
++
++class PrestitoAttivo(VocePrestito):
++    scaduto: bool
++    giorni_ritardo: int
++
++
++class PrestitoRestituito(VocePrestito):
++    data_restituzione: date
++    giorni_ritardo: int
++    esito: str
++
++
++class PrenotazioneAperta(BaseModel):
++    id: int
++    attrezzatura: str
++    stato: str
++    posizione: int | None
++    ultimo_giorno: date | None
++
++
++class SchedaPersona(PersonaLetta):
++    idoneita: IdoneitaLetta
++    prestiti_attivi: list[PrestitoAttivo]
++    prenotazioni_aperte: list[PrenotazioneAperta]
++
++
+ router = APIRouter(prefix="/api/persone")
+ 
+ 
+@@ -62,6 +103,24 @@ def crea(dati: DatiPersona, response: Response, session: UnitaDiLavoro):
+     return persona
+ 
+ 
++@router.get("/{persona_id}", response_model=SchedaPersona)
++def scheda(persona_id: IdPersona, request: Request, session: UnitaDiLavoro):
++    oggi = request.app.state.clock.oggi()
++    return persone.scheda(session, persona_id, oggi)
++
++
++@router.get("/{persona_id}/prestiti", response_model=Pagina[PrestitoRestituito])
++def storico(
++    persona_id: IdPersona,
++    parametri: Annotated[ParametriPagina, Query()],
++    request: Request,
++    session: UnitaDiLavoro,
++):
++    oggi = request.app.state.clock.oggi()
++    pagina = impagina(session, persone.storico(session, persona_id), parametri)
++    return pagina | {"items": persone.voci_storico(session, pagina["items"], oggi)}
++
++
+ @router.put("/{persona_id}", response_model=PersonaLetta)
+ def modifica(persona_id: IdPersona, dati: DatiPersona, session: UnitaDiLavoro):
+     return persone.modifica(session, persona_id, **dati.model_dump())
+diff --git a/app/services/persone.py b/app/services/persone.py
+index eba0689..81fac0f 100644
+--- a/app/services/persone.py
++++ b/app/services/persone.py
+@@ -1,14 +1,29 @@
+-"""Anagrafica delle persone (specifica §2.6, BR-07, BR-09).
++"""Anagrafica, scheda e storico delle persone (specifica §2.6, BR-07, BR-09).
+ 
+-Ogni funzione lavora nella transazione del chiamante e non fa commit.
++Ogni funzione lavora nella transazione del chiamante e non fa commit. `oggi`
++viene sempre dal Clock del chiamante.
+ """
+ 
+-from sqlalchemy import Select, func, or_, select
++from datetime import date
++
++from sqlalchemy import Select, and_, func, or_, select
+ from sqlalchemy.orm import Session
+ 
+ from app.db import contiene
++from app.domain.coda import posizioni_in_coda
+ from app.domain.errors import Conflitto, NonTrovato
+-from app.models import Persona, Prenotazione, Prestito
++from app.domain.idoneita import idoneita
++from app.domain.prestiti import giorni_ritardo, prestito_scaduto
++from app.models import (
++    Attrezzatura,
++    Copia,
++    Persona,
++    Prenotazione,
++    Prestito,
++    Riserva,
++    StatoPrenotazione,
++    StatoRiserva,
++)
+ 
+ 
+ def elenco(q: str, attiva: bool | None) -> Select:
+@@ -29,6 +44,60 @@ def elenco(q: str, attiva: bool | None) -> Select:
+     return query
+ 
+ 
++def scheda(session: Session, persona_id: int, oggi: date) -> dict:
++    """Anagrafica, idoneità, prestiti attivi e prenotazioni aperte (RF-007)."""
++    persona = _trova(session, persona_id)
++    esito = idoneita(session, persona, oggi)
++    return {
++        "id": persona.id,
++        "nome": persona.nome,
++        "cognome": persona.cognome,
++        "email": persona.email,
++        "attiva": persona.attiva,
++        "idoneita": {
++            "idonea": esito.idonea,
++            "motivi": [motivo.come_dict() for motivo in esito.motivi],
++        },
++        "prestiti_attivi": _prestiti_attivi(session, persona.id, oggi),
++        "prenotazioni_aperte": _prenotazioni_aperte(session, persona.id),
++    }
++
++
++def storico(session: Session, persona_id: int) -> Select:
++    """Query dei prestiti restituiti, dalla restituzione più recente."""
++    persona = _trova(session, persona_id)
++    return (
++        select(Prestito)
++        .where(
++            Prestito.persona_id == persona.id,
++            Prestito.data_restituzione.is_not(None),
++        )
++        .order_by(
++            Prestito.data_restituzione.desc(),
++            Prestito.data_inizio.desc(),
++            Prestito.id.desc(),
++        )
++    )
++
++
++def voci_storico(session: Session, prestiti: list[Prestito], oggi: date) -> list[dict]:
++    """Attrezzatura e copia dei prestiti di una pagina, con una sola query (BR-52)."""
++    query = (
++        select(Copia.id, Copia.codice_inventario, Attrezzatura.nome)
++        .join(Attrezzatura, Attrezzatura.id == Copia.attrezzatura_id)
++        .where(Copia.id.in_([prestito.copia_id for prestito in prestiti]))
++    )
++    copie = {copia_id: resto for copia_id, *resto in session.execute(query)}
++    return [
++        _voce_prestito(prestito, *copie[prestito.copia_id], oggi)
++        | {
++            "data_restituzione": prestito.data_restituzione,
++            "esito": prestito.esito,
++        }
++        for prestito in prestiti
++    ]
++
++
+ def crea(session: Session, nome: str, cognome: str, email: str) -> Persona:
+     _verifica_email_libera(session, email)
+     persona = Persona(nome=nome, cognome=cognome, email=email)
+@@ -80,6 +149,77 @@ def _trova(session: Session, persona_id: int) -> Persona:
+     return persona
+ 
+ 
++def _prestiti_attivi(session: Session, persona_id: int, oggi: date) -> list[dict]:
++    query = (
++        select(Prestito, Copia.codice_inventario, Attrezzatura.nome)
++        .join(Copia, Copia.id == Prestito.copia_id)
++        .join(Attrezzatura, Attrezzatura.id == Copia.attrezzatura_id)
++        .where(
++            Prestito.persona_id == persona_id, Prestito.data_restituzione.is_(None)
++        )
++        .order_by(Prestito.scadenza, Prestito.id)
++    )
++    return [
++        _voce_prestito(prestito, codice, nome, oggi)
++        | {"scaduto": prestito_scaduto(prestito, oggi)}
++        for prestito, codice, nome in session.execute(query)
++    ]
++
++
++def _voce_prestito(
++    prestito: Prestito, codice_inventario: str, attrezzatura: str, oggi: date
++) -> dict:
++    """Campi comuni ai prestiti attivi e allo storico."""
++    return {
++        "id": prestito.id,
++        "attrezzatura": attrezzatura,
++        "codice_inventario": codice_inventario,
++        "data_inizio": prestito.data_inizio,
++        "scadenza": prestito.scadenza,
++        "rinnovato": prestito.rinnovato,
++        "giorni_ritardo": giorni_ritardo(prestito, oggi),
++    }
++
++
++def _prenotazioni_aperte(session: Session, persona_id: int) -> list[dict]:
++    """In ordine di creazione; `ultimo_giorno` viene dalla riserva attiva."""
++    query = (
++        select(
++            Prenotazione.id,
++            Prenotazione.stato,
++            Attrezzatura.nome,
++            Riserva.ultimo_giorno,
++        )
++        .join(Attrezzatura, Attrezzatura.id == Prenotazione.attrezzatura_id)
++        .outerjoin(
++            Riserva,
++            and_(
++                Riserva.prenotazione_id == Prenotazione.id,
++                Riserva.stato == StatoRiserva.ATTIVA,
++            ),
++        )
++        .where(
++            Prenotazione.persona_id == persona_id,
++            Prenotazione.stato.in_(
++                (StatoPrenotazione.IN_ATTESA, StatoPrenotazione.RISERVATA)
++            ),
++        )
++        .order_by(Prenotazione.creata_il, Prenotazione.id)
++    )
++    righe = session.execute(query).all()
++    posizioni = posizioni_in_coda(session, [riga.id for riga in righe])
++    return [
++        {
++            "id": riga.id,
++            "attrezzatura": riga.nome,
++            "stato": riga.stato,
++            "posizione": posizioni.get(riga.id),
++            "ultimo_giorno": riga.ultimo_giorno,
++        }
++        for riga in righe
++    ]
++
++
+ def _verifica_email_libera(
+     session: Session, email: str, esclusa: int | None = None
+ ) -> None:
+diff --git a/app/services/prestiti.py b/app/services/prestiti.py
+index e945e8b..d68814f 100644
+--- a/app/services/prestiti.py
++++ b/app/services/prestiti.py
+@@ -70,14 +70,10 @@ def _verifica_idoneita(session: Session, persona: Persona, oggi: date) -> None:
+     motivi = idoneita(session, persona, oggi).motivi
+     if not motivi:
+         return
+-    dettagli = []
+-    for voce in motivi:
+-        dettaglio = {"motivo": voce.motivo}
+-        if voce.fino_al is not None:
+-            dettaglio["fino_al"] = voce.fino_al.isoformat()
+-        dettagli.append(dettaglio)
+     raise Conflitto(
+-        "PERSONA_NON_IDONEA", "La persona non può ricevere nuovi prestiti.", dettagli
++        "PERSONA_NON_IDONEA",
++        "La persona non può ricevere nuovi prestiti.",
++        [voce.come_dict() for voce in motivi],
+     )
+ 
+ 
+diff --git a/tests/test_task_013.py b/tests/test_task_013.py
+new file mode 100644
+index 0000000..0912d21
+--- /dev/null
++++ b/tests/test_task_013.py
+@@ -0,0 +1,248 @@
++"""Test di accettazione del task-013: API scheda persona e storico prestiti."""
++
++from datetime import UTC, date, datetime
++from itertools import count
++
++import pytest
++from sqlalchemy.orm import Session
++
++from app.models import (
++    Attrezzatura,
++    Copia,
++    PeriodoServizio,
++    Persona,
++    Prenotazione,
++    Prestito,
++    Riserva,
++)
++
++_progressivo = count(1)
++
++
++@pytest.fixture
++def client(client_autenticato):
++    return client_autenticato
++
++
++@pytest.fixture
++def db(app, client):
++    """Sessione per preparare i dati, a schema già creato."""
++    with Session(app.state.engine, expire_on_commit=False) as session:
++        yield session
++
++
++def salva(db, entita):
++    db.add(entita)
++    db.commit()
++    return entita
++
++
++def persona(db, nome="Sara", cognome="Galli"):
++    n = next(_progressivo)
++    return salva(
++        db, Persona(nome=nome, cognome=cognome, email=f"p{n}@example.org")
++    ).id
++
++
++def attrezzatura(db, nome="Proiettore"):
++    n = next(_progressivo)
++    return salva(db, Attrezzatura(codice=f"ATT-{n}", nome=nome)).id
++
++
++def copia(db, attrezzatura_id=None, codice=None):
++    esemplare = salva(
++        db,
++        Copia(
++            attrezzatura_id=attrezzatura_id or attrezzatura(db),
++            codice_inventario=codice or f"INV-{next(_progressivo)}",
++        ),
++    )
++    salva(db, PeriodoServizio(copia_id=esemplare.id, data_inizio=date(2026, 1, 1)))
++    return esemplare.id
++
++
++def prestito(db, persona_id, inizio, scadenza, reso=None, copia_id=None, **campi):
++    return salva(
++        db,
++        Prestito(
++            persona_id=persona_id,
++            copia_id=copia_id or copia(db),
++            data_inizio=inizio,
++            scadenza=scadenza,
++            data_restituzione=reso,
++            esito="REGOLARE" if reso else None,
++            **campi,
++        ),
++    ).id
++
++
++def prenotazione(db, attrezzatura_id, persona_id, stato="IN_ATTESA", ora=9):
++    return salva(
++        db,
++        Prenotazione(
++            persona_id=persona_id,
++            attrezzatura_id=attrezzatura_id,
++            stato=stato,
++            creata_il=datetime(2026, 12, 20, ora, tzinfo=UTC),
++        ),
++    ).id
++
++
++def riserva(db, prenotazione_id, copia_id, stato="ATTIVA", assegnata=date(2026, 12, 24)):
++    salva(
++        db,
++        Riserva(
++            prenotazione_id=prenotazione_id,
++            copia_id=copia_id,
++            data_assegnazione=assegnata,
++            ultimo_giorno=date(assegnata.year, assegnata.month, assegnata.day + 2),
++            stato=stato,
++        ),
++    )
++
++
++def leggi(client, url):
++    risposta = client.get(url)
++    assert risposta.status_code == 200, risposta.text
++    return risposta.json()
++
++
++def test_scenario_con_prestito_scaduto_e_blocco(db, client):
++    sara = persona(db)
++    email = db.get_one(Persona, sara).email
++    db.rollback()
++    proiettore = attrezzatura(db)
++    attivo = prestito(
++        db,
++        sara,
++        date(2026, 12, 7),
++        date(2026, 12, 21),
++        copia_id=copia(db, proiettore, "INV-0033"),
++    )
++    # Reso il 19/12 con 10 giorni di ritardo: bloccata fino al 29/12.
++    prestito(db, sara, date(2026, 11, 25), date(2026, 12, 9), date(2026, 12, 19))
++    fotocamera = attrezzatura(db, "Fotocamera")
++    prenotazione(db, fotocamera, persona(db), ora=8)
++    in_coda = prenotazione(db, fotocamera, sara, ora=9)
++
++    assert leggi(client, f"/api/persone/{sara}") == {
++        "id": sara,
++        "nome": "Sara",
++        "cognome": "Galli",
++        "email": email,
++        "attiva": True,
++        "idoneita": {
++            "idonea": False,
++            "motivi": [
++                {"motivo": "PRESTITO_SCADUTO"},
++                {"motivo": "BLOCCATA", "fino_al": "2026-12-29"},
++            ],
++        },
++        "prestiti_attivi": [
++            {
++                "id": attivo,
++                "attrezzatura": "Proiettore",
++                "codice_inventario": "INV-0033",
++                "data_inizio": "2026-12-07",
++                "scadenza": "2026-12-21",
++                "rinnovato": False,
++                "scaduto": True,
++                "giorni_ritardo": 3,
++            }
++        ],
++        "prenotazioni_aperte": [
++            {
++                "id": in_coda,
++                "attrezzatura": "Fotocamera",
++                "stato": "IN_ATTESA",
++                "posizione": 2,
++                "ultimo_giorno": None,
++            }
++        ],
++    }
++
++
++def test_posizione_e_ultimo_giorno_secondo_lo_stato(db, client):
++    persona_id = persona(db)
++    tablet, fotocamera = attrezzatura(db, "Tablet"), attrezzatura(db, "Fotocamera")
++    riservata = prenotazione(db, tablet, persona_id, "RISERVATA", ora=8)
++    # La riserva sostituita non deve contare: vale solo quella attiva.
++    riserva(db, riservata, copia(db, tablet), "SOSTITUITA", date(2026, 12, 20))
++    riserva(db, riservata, copia(db, tablet))
++    prenotazione(db, fotocamera, persona(db), ora=8)
++    # Le prenotazioni chiuse non occupano posti in coda né compaiono.
++    prenotazione(db, fotocamera, persona(db), "ANNULLATA", ora=8)
++    in_attesa = prenotazione(db, fotocamera, persona_id, ora=9)
++    prenotazione(db, fotocamera, persona(db), ora=10)
++    prenotazione(db, attrezzatura(db), persona_id, "EVASA")
++
++    scheda = leggi(client, f"/api/persone/{persona_id}")
++
++    assert scheda["idoneita"] == {"idonea": True, "motivi": []}
++    assert scheda["prenotazioni_aperte"] == [
++        {
++            "id": riservata,
++            "attrezzatura": "Tablet",
++            "stato": "RISERVATA",
++            "posizione": None,
++            "ultimo_giorno": "2026-12-26",
++        },
++        {
++            "id": in_attesa,
++            "attrezzatura": "Fotocamera",
++            "stato": "IN_ATTESA",
++            "posizione": 2,
++            "ultimo_giorno": None,
++        },
++    ]
++
++
++def test_storico_senza_attivi_ordinato_e_paginato(db, client):
++    persona_id = persona(db)
++    tablet = attrezzatura(db, "Tablet")
++    # Inseriti in ordine sparso: conta la data di restituzione, non l'id.
++    medio = prestito(
++        db, persona_id, date(2026, 10, 1), date(2026, 10, 15), date(2026, 10, 10)
++    )
++    recente = prestito(
++        db,
++        persona_id,
++        date(2026, 11, 25),
++        date(2026, 12, 9),
++        date(2026, 12, 19),
++        copia_id=copia(db, tablet, "INV-0100"),
++    )
++    vecchio = prestito(
++        db, persona_id, date(2026, 9, 1), date(2026, 9, 15), date(2026, 9, 15)
++    )
++    prestito(db, persona_id, date(2026, 12, 20), date(2027, 1, 3))
++    prestito(db, persona(db), date(2026, 12, 1), date(2026, 12, 15), date(2026, 12, 2))
++    url = f"/api/persone/{persona_id}/prestiti"
++
++    tutto = leggi(client, url)
++
++    assert [p["id"] for p in tutto["items"]] == [recente, medio, vecchio]
++    assert (tutto["page"], tutto["page_size"], tutto["total"]) == (1, 50, 3)
++    assert tutto["items"][0] == {
++        "id": recente,
++        "attrezzatura": "Tablet",
++        "codice_inventario": "INV-0100",
++        "data_inizio": "2026-11-25",
++        "scadenza": "2026-12-09",
++        "data_restituzione": "2026-12-19",
++        "rinnovato": False,
++        "giorni_ritardo": 10,
++        "esito": "REGOLARE",
++    }
++    for pagina, attesi in ((1, [recente, medio]), (2, [vecchio]), (3, [])):
++        corpo = leggi(client, f"{url}?page={pagina}&page_size=2")
++        assert [p["id"] for p in corpo["items"]] == attesi
++        assert (corpo["page"], corpo["page_size"], corpo["total"]) == (pagina, 2, 3)
++
++
++@pytest.mark.parametrize("url", ["/api/persone/999", "/api/persone/999/prestiti"])
++def test_persona_inesistente(client, url):
++    risposta = client.get(url)
++
++    assert risposta.status_code == 404
++    assert risposta.json()["error"]["code"] == "PERSONA_NON_TROVATA"

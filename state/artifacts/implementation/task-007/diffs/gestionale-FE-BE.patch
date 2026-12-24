@@ -1,0 +1,1042 @@
+diff --git a/app/main.py b/app/main.py
+index ac65703..5b1e0d9 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -14,7 +14,7 @@ from app.config import Settings, load_settings
+ from app.db import create_db_engine, init_schema
+ from app.errors import register_error_handlers
+ from app.protezione import Protezione
+-from app.routers import auth
++from app.routers import attrezzature, auth
+ from app.services.autenticazione import Autenticazione, Sessioni
+ from app.services.riserve import allinea
+ 
+@@ -60,6 +60,7 @@ def create_app(settings: Settings | None = None, clock: Clock | None = None) ->
+     )
+     app.include_router(auth.router_login)
+     app.include_router(auth.router)
++    app.include_router(attrezzature.router)
+     app.add_api_route("/login", _pagina_login, methods=["GET", "HEAD"])
+     app.mount("/static", StaticFiles(directory=_STATIC), name="static")
+     return app
+diff --git a/app/routers/attrezzature.py b/app/routers/attrezzature.py
+new file mode 100644
+index 0000000..5e45f59
+--- /dev/null
++++ b/app/routers/attrezzature.py
+@@ -0,0 +1,109 @@
++"""Endpoint delle attrezzature (specifica §2.3)."""
++
++from datetime import date, datetime
++from typing import Annotated
++
++from fastapi import APIRouter, Path, Query, Request, Response
++from pydantic import BaseModel, Field
++
++from app.domain.copie import StatoCopia
++from app.pagination import Pagina, ParametriPagina
++from app.schemas import DatiAttrezzatura
++from app.services import catalogo
++from app.uow import UnitaDiLavoro
++
++PERCORSO = "/api/attrezzature"
++
++# Oltre il massimo intero di SQLite la query fallirebbe invece di non trovare nulla.
++IdAttrezzatura = Annotated[int, Path(ge=1, le=2**63 - 1)]
++
++
++class Filtri(ParametriPagina):
++    q: str = Field(default="", max_length=200)
++
++
++class Attrezzatura(BaseModel):
++    id: int
++    codice: str
++    nome: str
++    descrizione: str | None
++
++
++class ConteggiCopie(BaseModel):
++    in_servizio: int
++    disponibili: int
++    in_prestito: int
++    riservate: int
++
++
++class VoceElenco(Attrezzatura):
++    copie: ConteggiCopie
++    in_attesa: int
++
++
++class ConteggiDettaglio(ConteggiCopie):
++    in_attesa: int
++
++
++class Persona(BaseModel):
++    id: int
++    nome: str
++    cognome: str
++
++
++class Copia(BaseModel):
++    id: int
++    codice_inventario: str
++    stato: StatoCopia
++    persona: Persona | None
++    scadenza: date | None
++    prestito_id: int | None
++    eliminabile: bool
++
++
++class Prenotato(BaseModel):
++    prenotazione_id: int
++    posizione: int
++    persona: Persona
++    creata_il: datetime
++
++
++class Dettaglio(Attrezzatura):
++    conteggi: ConteggiDettaglio
++    copie: list[Copia]
++    coda: list[Prenotato]
++
++
++router = APIRouter()
++
++
++@router.get(PERCORSO, response_model=Pagina[VoceElenco])
++def elenco(filtri: Annotated[Filtri, Query()], session: UnitaDiLavoro):
++    return catalogo.elenco(session, filtri.q, filtri)
++
++
++@router.post(PERCORSO, status_code=201, response_model=Attrezzatura)
++def crea(dati: DatiAttrezzatura, response: Response, session: UnitaDiLavoro):
++    attrezzatura = catalogo.crea(session, dati)
++    response.headers["Location"] = f"{PERCORSO}/{attrezzatura.id}"
++    return attrezzatura
++
++
++@router.get(PERCORSO + "/{attrezzatura_id}", response_model=Dettaglio)
++def dettaglio(
++    attrezzatura_id: IdAttrezzatura, request: Request, session: UnitaDiLavoro
++):
++    tz = request.app.state.clock.tz
++    return catalogo.dettaglio(session, attrezzatura_id, tz)
++
++
++@router.put(PERCORSO + "/{attrezzatura_id}", response_model=Attrezzatura)
++def sostituisci(
++    attrezzatura_id: IdAttrezzatura, dati: DatiAttrezzatura, session: UnitaDiLavoro
++):
++    return catalogo.sostituisci(session, attrezzatura_id, dati)
++
++
++@router.delete(PERCORSO + "/{attrezzatura_id}", status_code=204)
++def elimina(attrezzatura_id: IdAttrezzatura, session: UnitaDiLavoro):
++    catalogo.elimina(session, attrezzatura_id)
+diff --git a/app/schemas.py b/app/schemas.py
+index 07e7cb3..a87f55e 100644
+--- a/app/schemas.py
++++ b/app/schemas.py
+@@ -1,8 +1,19 @@
+-"""Base degli schemi delle richieste (specifica §2.1)."""
++"""Schemi delle richieste (specifica §2.1) e tipi dei campi condivisi.
+ 
+-from typing import Any
++I tipi dei campi tolgono da sé gli spazi esterni: valgono allo stesso modo nelle
++richieste API e nell'importazione (BR-31).
++"""
+ 
+-from pydantic import BaseModel, ConfigDict, ValidationInfo, field_validator
++from typing import Annotated, Any
++
++from pydantic import (
++    AfterValidator,
++    BaseModel,
++    ConfigDict,
++    StringConstraints,
++    ValidationInfo,
++    field_validator,
++)
+ 
+ 
+ class SenzaStrip:
+@@ -25,3 +36,26 @@ class Schema(BaseModel):
+         if isinstance(valore, str) and SenzaStrip not in campo.metadata:
+             return valore.strip()
+         return valore
++
++
++def _testo(minimo: int, massimo: int) -> StringConstraints:
++    return StringConstraints(
++        strip_whitespace=True, min_length=minimo, max_length=massimo
++    )
++
++
++# Attrezzatura (§2.3). L'univocità del codice, con casefold, la verifica il Catalogo.
++CodiceAttrezzatura = Annotated[str, _testo(1, 50)]
++NomeAttrezzatura = Annotated[str, _testo(1, 200)]
++Descrizione = Annotated[
++    Annotated[str, _testo(0, 2000)] | None,
++    AfterValidator(lambda valore: valore or None),
++]
++
++
++class DatiAttrezzatura(Schema):
++    """Dati anagrafici di un'attrezzatura, in creazione e in sostituzione."""
++
++    codice: CodiceAttrezzatura
++    nome: NomeAttrezzatura
++    descrizione: Descrizione = None
+diff --git a/app/services/catalogo.py b/app/services/catalogo.py
+new file mode 100644
+index 0000000..2f10a1f
+--- /dev/null
++++ b/app/services/catalogo.py
+@@ -0,0 +1,212 @@
++"""Servizio Catalogo: attrezzature (specifica §2.3, BR-07, BR-09).
++
++Ogni funzione lavora nella transazione del chiamante e non fa commit.
++"""
++
++from dataclasses import asdict
++from zoneinfo import ZoneInfo
++
++from sqlalchemy import exists, func, or_, select
++from sqlalchemy.orm import Session
++
++from app.db import contiene
++from app.domain.conteggi import conteggi_attrezzature
++from app.domain.copie import StatoCopia, stato_copia_sql
++from app.domain.errors import Conflitto, NonTrovato
++from app.models import (
++    Attrezzatura,
++    Copia,
++    Persona,
++    Prenotazione,
++    Prestito,
++    Riserva,
++    StatoPrenotazione,
++    StatoRiserva,
++)
++from app.pagination import ParametriPagina, impagina
++from app.schemas import DatiAttrezzatura
++
++
++def elenco(session: Session, q: str, parametri: ParametriPagina) -> dict:
++    """Pagina di attrezzature con i conteggi; il numero di query è fisso (BR-52)."""
++    query = select(Attrezzatura).order_by(
++        func.casefold(Attrezzatura.nome),
++        func.casefold(Attrezzatura.codice),
++        Attrezzatura.id,
++    )
++    if q:
++        query = query.where(
++            or_(contiene(Attrezzatura.codice, q), contiene(Attrezzatura.nome, q))
++        )
++    pagina = impagina(session, query, parametri)
++    conteggi = conteggi_attrezzature(session, [a.id for a in pagina["items"]])
++    items = []
++    for attrezzatura in pagina["items"]:
++        copie = asdict(conteggi[attrezzatura.id])
++        in_attesa = copie.pop("in_attesa")
++        items.append(
++            _anagrafica(attrezzatura) | {"copie": copie, "in_attesa": in_attesa}
++        )
++    return pagina | {"items": items}
++
++
++def dettaglio(session: Session, attrezzatura_id: int, tz: ZoneInfo) -> dict:
++    """Attrezzatura con conteggi, copie e coda; gli istanti sono nel fuso `tz`."""
++    attrezzatura = _trova(session, attrezzatura_id)
++    conteggi = conteggi_attrezzature(session, [attrezzatura.id])[attrezzatura.id]
++    return _anagrafica(attrezzatura) | {
++        "conteggi": asdict(conteggi),
++        "copie": _copie(session, attrezzatura.id),
++        "coda": _coda(session, attrezzatura.id, tz),
++    }
++
++
++def crea(session: Session, dati: DatiAttrezzatura) -> Attrezzatura:
++    _verifica_codice_libero(session, dati.codice)
++    attrezzatura = Attrezzatura(**dati.model_dump())
++    session.add(attrezzatura)
++    session.flush()
++    return attrezzatura
++
++
++def sostituisci(
++    session: Session, attrezzatura_id: int, dati: DatiAttrezzatura
++) -> Attrezzatura:
++    attrezzatura = _trova(session, attrezzatura_id)
++    _verifica_codice_libero(session, dati.codice, escluso_id=attrezzatura.id)
++    for campo, valore in dati.model_dump().items():
++        setattr(attrezzatura, campo, valore)
++    session.flush()
++    return attrezzatura
++
++
++def elimina(session: Session, attrezzatura_id: int) -> None:
++    """Elimina se non ha copie, prestiti né prenotazioni, anche passati (BR-09)."""
++    attrezzatura = _trova(session, attrezzatura_id)
++    della_attrezzatura = Copia.attrezzatura_id == attrezzatura.id
++    legami = {
++        "HA_COPIE": exists().where(della_attrezzatura),
++        "HA_PRESTITI": exists().where(Prestito.copia_id == Copia.id, della_attrezzatura),
++        "HA_PRENOTAZIONI": exists().where(
++            Prenotazione.attrezzatura_id == attrezzatura.id
++        ),
++    }
++    presenti = session.execute(select(*legami.values())).one()
++    motivi = [{"motivo": motivo} for motivo, c_e in zip(legami, presenti) if c_e]
++    if motivi:
++        raise Conflitto(
++            "ATTREZZATURA_NON_ELIMINABILE",
++            "L'attrezzatura non può essere eliminata.",
++            motivi,
++        )
++    session.delete(attrezzatura)
++    session.flush()
++
++
++def _trova(session: Session, attrezzatura_id: int) -> Attrezzatura:
++    attrezzatura = session.get(Attrezzatura, attrezzatura_id)
++    if attrezzatura is None:
++        raise NonTrovato("ATTREZZATURA_NON_TROVATA", "Attrezzatura non trovata.")
++    return attrezzatura
++
++
++def _verifica_codice_libero(
++    session: Session, codice: str, escluso_id: int | None = None
++) -> None:
++    query = select(Attrezzatura.id).where(Attrezzatura.codice_norm == codice.casefold())
++    if escluso_id is not None:
++        query = query.where(Attrezzatura.id != escluso_id)
++    if session.scalar(query) is not None:
++        raise Conflitto(
++            "CODICE_DUPLICATO", "Esiste già un'attrezzatura con questo codice."
++        )
++
++
++def _anagrafica(attrezzatura: Attrezzatura) -> dict:
++    return {
++        "id": attrezzatura.id,
++        "codice": attrezzatura.codice,
++        "nome": attrezzatura.nome,
++        "descrizione": attrezzatura.descrizione,
++    }
++
++
++def _persona(persona: Persona) -> dict:
++    return {"id": persona.id, "nome": persona.nome, "cognome": persona.cognome}
++
++
++def _copie(session: Session, attrezzatura_id: int) -> list[dict]:
++    della_attrezzatura = Copia.attrezzatura_id == attrezzatura_id
++    prestiti = {
++        prestito.copia_id: (prestito, persona)
++        for prestito, persona in session.execute(
++            select(Prestito, Persona)
++            .join(Persona, Persona.id == Prestito.persona_id)
++            .join(Copia, Copia.id == Prestito.copia_id)
++            .where(della_attrezzatura, Prestito.data_restituzione.is_(None))
++        )
++    }
++    riserve = {
++        riserva.copia_id: (riserva, persona)
++        for riserva, persona in session.execute(
++            select(Riserva, Persona)
++            .join(Prenotazione, Prenotazione.id == Riserva.prenotazione_id)
++            .join(Persona, Persona.id == Prenotazione.persona_id)
++            .join(Copia, Copia.id == Riserva.copia_id)
++            .where(della_attrezzatura, Riserva.stato == StatoRiserva.ATTIVA)
++        )
++    }
++    # Con uno storico di prestiti o riserve la copia non si elimina (BR-09).
++    eliminabile = ~(
++        exists().where(Prestito.copia_id == Copia.id).correlate(Copia)
++        | exists().where(Riserva.copia_id == Copia.id).correlate(Copia)
++    )
++
++    copie = []
++    for copia_id, codice_inventario, stato, senza_storico in session.execute(
++        select(Copia.id, Copia.codice_inventario, stato_copia_sql(), eliminabile)
++        .where(della_attrezzatura)
++        .order_by(func.casefold(Copia.codice_inventario), Copia.id)
++    ):
++        persona = scadenza = prestito_id = None
++        if stato == StatoCopia.IN_PRESTITO:
++            prestito, intestatario = prestiti[copia_id]
++            persona, scadenza = _persona(intestatario), prestito.scadenza
++            prestito_id = prestito.id
++        elif stato == StatoCopia.RISERVATA:
++            riserva, intestatario = riserve[copia_id]
++            persona, scadenza = _persona(intestatario), riserva.ultimo_giorno
++        copie.append(
++            {
++                "id": copia_id,
++                "codice_inventario": codice_inventario,
++                "stato": stato,
++                "persona": persona,
++                "scadenza": scadenza,
++                "prestito_id": prestito_id,
++                "eliminabile": bool(senza_storico),
++            }
++        )
++    return copie
++
++
++def _coda(session: Session, attrezzatura_id: int, tz: ZoneInfo) -> list[dict]:
++    in_attesa = session.execute(
++        select(Prenotazione, Persona)
++        .join(Persona, Persona.id == Prenotazione.persona_id)
++        .where(
++            Prenotazione.attrezzatura_id == attrezzatura_id,
++            Prenotazione.stato == StatoPrenotazione.IN_ATTESA,
++        )
++        # Stesso ordine di `posizione_in_coda` (BR-17).
++        .order_by(Prenotazione.creata_il, Prenotazione.id)
++    )
++    return [
++        {
++            "prenotazione_id": prenotazione.id,
++            "posizione": posizione,
++            "persona": _persona(persona),
++            "creata_il": prenotazione.creata_il.astimezone(tz),
++        }
++        for posizione, (prenotazione, persona) in enumerate(in_attesa, start=1)
++    ]
+diff --git a/tests/test_task_007.py b/tests/test_task_007.py
+new file mode 100644
+index 0000000..99773cd
+--- /dev/null
++++ b/tests/test_task_007.py
+@@ -0,0 +1,628 @@
++"""Test di accettazione del task-007: API delle attrezzature (specifica §2.3)."""
++
++import json
++from datetime import UTC, date, datetime
++
++import pytest
++from fastapi.testclient import TestClient
++from sqlalchemy import event, func, select
++from sqlalchemy.orm import Session
++
++from app.models import (
++    Attrezzatura,
++    Copia,
++    PeriodoServizio,
++    Persona,
++    Prenotazione,
++    Prestito,
++    Riserva,
++)
++
++BASE = "/api/attrezzature"
++PROIETTORE = {"codice": "PRJ-01", "nome": "Proiettore", "descrizione": "Full HD, HDMI"}
++
++
++@pytest.fixture
++def client(client_autenticato):
++    return client_autenticato
++
++
++def salva(app, *entita):
++    with Session(app.state.engine, expire_on_commit=False) as session, session.begin():
++        for voce in entita:
++            session.add(voce)
++            session.flush()
++
++
++def quante(app, modello=Attrezzatura):
++    with Session(app.state.engine) as session:
++        return session.scalar(select(func.count()).select_from(modello))
++
++
++def persona(id_, nome="Anna", cognome="Verdi"):
++    return Persona(
++        id=id_, nome=nome, cognome=cognome, email=f"persona{id_}@example.org"
++    )
++
++
++def copia(app, id_, attrezzatura_id=7, *, fine=None, codice=None):
++    salva(
++        app,
++        Copia(
++            id=id_,
++            attrezzatura_id=attrezzatura_id,
++            codice_inventario=codice or f"INV-{id_:04}",
++        ),
++        PeriodoServizio(
++            copia_id=id_,
++            data_inizio=date(2026, 1, 1),
++            data_fine=fine,
++            motivo_fine="RITIRATA" if fine else None,
++        ),
++    )
++
++
++def prestito(app, id_, copia_id, persona_id, scadenza, restituito=None):
++    salva(
++        app,
++        Prestito(
++            id=id_,
++            copia_id=copia_id,
++            persona_id=persona_id,
++            data_inizio=date(2026, 12, 1),
++            scadenza=scadenza,
++            data_restituzione=restituito,
++            esito="REGOLARE" if restituito else None,
++        ),
++    )
++
++
++def prenotazione(app, id_, persona_id, stato, attrezzatura_id=7, creata_il=None):
++    salva(
++        app,
++        Prenotazione(
++            id=id_,
++            persona_id=persona_id,
++            attrezzatura_id=attrezzatura_id,
++            stato=stato,
++            creata_il=creata_il or datetime(2026, 12, 20, 9, tzinfo=UTC),
++        ),
++    )
++
++
++def riserva(app, prenotazione_id, copia_id, stato="ATTIVA"):
++    salva(
++        app,
++        Riserva(
++            prenotazione_id=prenotazione_id,
++            copia_id=copia_id,
++            data_assegnazione=date(2026, 12, 24),
++            ultimo_giorno=date(2026, 12, 26),
++            stato=stato,
++        ),
++    )
++
++
++def esempio_della_specifica(app):
++    """I dati dell'esempio di `GET /api/attrezzature/7`."""
++    salva(
++        app,
++        Attrezzatura(id=7, **PROIETTORE),
++        persona(4, "Anna", "Verdi"),
++        persona(9, "Luca", "Neri"),
++        persona(11, "Sara", "Galli"),
++        persona(12, "Paolo", "Riva"),
++    )
++    for id_ in (31, 32, 33):
++        copia(app, id_)
++    prestito(app, 120, 31, 4, date(2027, 1, 7))
++    prestito(app, 98, 33, 11, date(2026, 12, 21))
++    prenotazione(app, 50, 9, "RISERVATA")
++    riserva(app, 50, 32)
++    prenotazione(
++        app, 55, 12, "IN_ATTESA", creata_il=datetime(2026, 12, 22, 9, 15, tzinfo=UTC)
++    )
++
++
++def errore(risposta, status, code):
++    assert risposta.status_code == status, risposta.text
++    corpo = risposta.json()["error"]
++    assert corpo["code"] == code
++    assert corpo["message"]
++    return corpo.get("details")
++
++
++def campi_non_validi(risposta):
++    return [d["campo"] for d in errore(risposta, 422, "VALIDAZIONE")]
++
++
++# Errori comuni S e C
++
++RICHIESTE = [
++    ("GET", BASE),
++    ("POST", BASE),
++    ("GET", f"{BASE}/7"),
++    ("PUT", f"{BASE}/7"),
++    ("DELETE", f"{BASE}/7"),
++]
++
++
++@pytest.mark.parametrize(("metodo", "path"), RICHIESTE)
++def test_senza_sessione(app, metodo, path):
++    with TestClient(app) as anonimo:
++        risposta = anonimo.request(metodo, path, json=PROIETTORE)
++
++    errore(risposta, 401, "NON_AUTENTICATO")
++
++
++@pytest.mark.parametrize(
++    ("metodo", "path"), [r for r in RICHIESTE if r[0] != "GET"]
++)
++def test_senza_token_csrf(app, client, metodo, path):
++    salva(app, Attrezzatura(id=7, codice="X-1", nome="Cavo"))
++    del client.headers["X-CSRF-Token"]
++
++    risposta = client.request(metodo, path, json=PROIETTORE)
++
++    errore(risposta, 403, "CSRF_NON_VALIDO")
++    assert client.get(f"{BASE}/7").json()["nome"] == "Cavo"
++    assert quante(app) == 1
++
++
++# GET /api/attrezzature
++
++
++def test_elenco(app, client):
++    esempio_della_specifica(app)
++    copia(app, 34, fine=date(2026, 12, 1))
++
++    risposta = client.get(BASE, params={"q": "proiet", "page": 1})
++
++    assert risposta.status_code == 200
++    assert risposta.json() == {
++        "items": [
++            {
++                "id": 7,
++                **PROIETTORE,
++                "copie": {
++                    "in_servizio": 3,
++                    "disponibili": 0,
++                    "in_prestito": 2,
++                    "riservate": 1,
++                },
++                "in_attesa": 1,
++            }
++        ],
++        "page": 1,
++        "page_size": 50,
++        "total": 1,
++    }
++
++
++@pytest.mark.parametrize(
++    ("q", "attesi"),
++    [
++        ("", ["B-2", "A-1", "C_3"]),
++        ("   ", ["B-2", "A-1", "C_3"]),
++        ("a-1", ["A-1"]),  # sul codice
++        ("  STRASSE ", ["A-1"]),  # sul nome, con casefold
++        ("_", ["C_3"]),
++        ("%", []),
++        ("full hd", []),  # la descrizione non è cercata
++    ],
++)
++def test_elenco_ricerca_e_ordine(app, client, q, attesi):
++    salva(
++        app,
++        Attrezzatura(codice="C_3", nome="Tablet", descrizione="Full HD"),
++        Attrezzatura(codice="A-1", nome="straße"),
++        Attrezzatura(codice="B-2", nome="Proiettore"),
++    )
++
++    risposta = client.get(BASE, params={"q": q})
++
++    assert [voce["codice"] for voce in risposta.json()["items"]] == attesi
++    assert risposta.json()["total"] == len(attesi)
++
++
++def test_elenco_ordine_per_nome_poi_codice_e_paginazione(app, client):
++    salva(
++        app,
++        Attrezzatura(codice="Z", nome="cavo"),
++        Attrezzatura(codice="b", nome="Cavo"),
++        Attrezzatura(codice="A", nome="Cavo"),
++        Attrezzatura(codice="C", nome="Adattatore"),
++    )
++
++    pagine = [
++        client.get(BASE, params={"page": page, "page_size": 3}).json()
++        for page in (1, 2)
++    ]
++
++    assert [[v["codice"] for v in p["items"]] for p in pagine] == [
++        ["C", "A", "b"],
++        ["Z"],
++    ]
++    assert pagine[1] | {"items": []} == {
++        "items": [],
++        "page": 2,
++        "page_size": 3,
++        "total": 4,
++    }
++
++
++@pytest.mark.parametrize(
++    ("query", "campo"),
++    [
++        ({"q": "a" * 201}, "q"),
++        ({"page": 0}, "page"),
++        ({"page_size": 201}, "page_size"),
++        ({"altro": 1}, "altro"),
++    ],
++)
++def test_elenco_query_non_valida(client, query, campo):
++    assert campi_non_validi(client.get(BASE, params=query)) == [campo]
++
++
++def test_elenco_q_di_200_caratteri(client):
++    assert client.get(BASE, params={"q": "a" * 200}).status_code == 200
++
++
++def test_il_numero_di_query_dell_elenco_non_cresce_con_le_righe(app, client):
++    def aggiungi(n):
++        salva(
++            app,
++            Attrezzatura(id=n, codice=f"A-{n}", nome="Proiettore"),
++            persona(n),
++            persona(1000 + n),
++        )
++        copia(app, 2 * n, n)
++        copia(app, 2 * n + 1, n)
++        prestito(app, n, 2 * n, n, date(2027, 1, 7))
++        prenotazione(app, n, n, "RISERVATA", n)
++        riserva(app, n, 2 * n + 1)
++        prenotazione(app, 1000 + n, 1000 + n, "IN_ATTESA", n)
++
++    def conta_query(righe):
++        istruzioni = []
++
++        def registra(_conn, _cursor, istruzione, *_):
++            istruzioni.append(istruzione)
++
++        event.listen(app.state.engine, "before_cursor_execute", registra)
++        try:
++            risposta = client.get(BASE)
++        finally:
++            event.remove(app.state.engine, "before_cursor_execute", registra)
++        assert len(risposta.json()["items"]) == righe
++        return len(istruzioni)
++
++    aggiungi(1)
++    con_una_riga = conta_query(1)
++    for n in range(2, 31):
++        aggiungi(n)
++
++    assert conta_query(30) == con_una_riga
++
++
++# POST /api/attrezzature
++
++
++def test_creazione(app, client):
++    risposta = client.post(BASE, json=PROIETTORE)
++
++    assert risposta.status_code == 201
++    id_ = risposta.json()["id"]
++    assert risposta.headers["location"] == f"{BASE}/{id_}"
++    assert risposta.json() == {"id": id_, **PROIETTORE}
++    assert client.get(risposta.headers["location"]).json()["codice"] == "PRJ-01"
++
++
++@pytest.mark.parametrize("descrizione", ["assente", None, "", "   "])
++def test_creazione_descrizione_vuota_e_spazi(client, descrizione):
++    dati = {"codice": "  PRJ-01 ", "nome": " Proiettore  "}
++    if descrizione != "assente":
++        dati["descrizione"] = descrizione
++
++    risposta = client.post(BASE, json=dati)
++
++    assert risposta.status_code == 201
++    assert risposta.json() | {"id": 0} == {
++        "id": 0,
++        "codice": "PRJ-01",
++        "nome": "Proiettore",
++        "descrizione": None,
++    }
++
++
++def test_creazione_alle_lunghezze_massime(client):
++    # Gli spazi esterni non contano nella lunghezza.
++    dati = {
++        "codice": f" {'c' * 50} ",
++        "nome": "n" * 200,
++        "descrizione": "d" * 2000,
++    }
++
++    assert client.post(BASE, json=dati).status_code == 201
++
++
++NON_VALIDI = [
++    ({"codice": None}, "codice"),
++    ({"codice": "  "}, "codice"),
++    ({"codice": "c" * 51}, "codice"),
++    ({"codice": 1}, "codice"),
++    ({"codice": "\ud800"}, "codice"),
++    ({"nome": ""}, "nome"),
++    ({"nome": "n" * 201}, "nome"),
++    ({"descrizione": "d" * 2001}, "descrizione"),
++    ({"descrizione": 1}, "descrizione"),
++    ({"id": 3}, "id"),
++]
++
++
++@pytest.mark.parametrize(("modifica", "campo"), NON_VALIDI)
++@pytest.mark.parametrize(("metodo", "path"), [("POST", BASE), ("PUT", f"{BASE}/7")])
++def test_corpo_non_valido(app, client, metodo, path, modifica, campo):
++    salva(app, Attrezzatura(id=7, codice="X-1", nome="Cavo"))
++
++    # `json.dumps` di httpx non codifica i surrogati isolati.
++    risposta = client.request(
++        metodo,
++        path,
++        content=json.dumps(PROIETTORE | modifica),
++        headers={"Content-Type": "application/json"},
++    )
++
++    assert campi_non_validi(risposta) == [campo]
++    assert client.get(f"{BASE}/7").json()["nome"] == "Cavo"
++    assert quante(app) == 1
++
++
++@pytest.mark.parametrize("campo", ["codice", "nome"])
++@pytest.mark.parametrize(("metodo", "path"), [("POST", BASE), ("PUT", f"{BASE}/7")])
++def test_campo_obbligatorio_mancante(app, client, metodo, path, campo):
++    salva(app, Attrezzatura(id=7, codice="X-1", nome="Cavo"))
++    dati = {k: v for k, v in PROIETTORE.items() if k != campo}
++
++    assert campi_non_validi(client.request(metodo, path, json=dati)) == [campo]
++
++
++@pytest.mark.parametrize(
++    ("esistente", "nuovo"), [("PRJ-01", "prj-01"), ("Straße", "STRASSE")]
++)
++def test_codice_duplicato_in_creazione(app, client, esistente, nuovo):
++    salva(app, Attrezzatura(codice=esistente, nome="Cavo"))
++
++    risposta = client.post(BASE, json=PROIETTORE | {"codice": f" {nuovo} "})
++
++    errore(risposta, 409, "CODICE_DUPLICATO")
++    assert quante(app) == 1
++
++
++# PUT /api/attrezzature/{id}
++
++
++def test_sostituzione(app, client):
++    salva(app, Attrezzatura(id=7, **PROIETTORE))
++    dati = {"codice": "PRJ-01", "nome": "Videoproiettore", "descrizione": None}
++
++    risposta = client.put(f"{BASE}/7", json=dati)
++
++    assert risposta.status_code == 200
++    assert risposta.json() == {"id": 7, **dati}
++    salvata = client.get(f"{BASE}/7").json()
++    assert {k: salvata[k] for k in dati} == dati
++
++
++def test_sostituzione_completa_senza_descrizione(app, client):
++    salva(app, Attrezzatura(id=7, **PROIETTORE))
++
++    risposta = client.put(f"{BASE}/7", json={"codice": "PRJ-02", "nome": "Schermo"})
++
++    assert risposta.json() == {
++        "id": 7,
++        "codice": "PRJ-02",
++        "nome": "Schermo",
++        "descrizione": None,
++    }
++
++
++def test_codice_duplicato_in_modifica(app, client):
++    salva(
++        app,
++        Attrezzatura(id=7, codice="PRJ-01", nome="Proiettore"),
++        Attrezzatura(id=8, codice="CAM-01", nome="Fotocamera"),
++    )
++
++    risposta = client.put(f"{BASE}/8", json={"codice": "prj-01", "nome": "Altro"})
++
++    errore(risposta, 409, "CODICE_DUPLICATO")
++    assert client.get(f"{BASE}/8").json()["nome"] == "Fotocamera"
++    # Cambiare le maiuscole del proprio codice è ammesso e aggiorna l'univocità.
++    proprio = client.put(f"{BASE}/8", json={"codice": "cam-01", "nome": "Fotocamera"})
++    assert proprio.json()["codice"] == "cam-01"
++    client.put(f"{BASE}/8", json={"codice": "NUOVO", "nome": "Fotocamera"})
++    errore(
++        client.post(BASE, json={"codice": "nuovo", "nome": "Altro"}),
++        409,
++        "CODICE_DUPLICATO",
++    )
++
++
++# GET /api/attrezzature/{id}
++
++
++def test_dettaglio_come_nell_esempio(app, client):
++    esempio_della_specifica(app)
++
++    risposta = client.get(f"{BASE}/7")
++
++    assert risposta.status_code == 200
++    assert risposta.json() == {
++        "id": 7,
++        **PROIETTORE,
++        "conteggi": {
++            "in_servizio": 3,
++            "disponibili": 0,
++            "in_prestito": 2,
++            "riservate": 1,
++            "in_attesa": 1,
++        },
++        "copie": [
++            {
++                "id": 31,
++                "codice_inventario": "INV-0031",
++                "stato": "IN_PRESTITO",
++                "persona": {"id": 4, "nome": "Anna", "cognome": "Verdi"},
++                "scadenza": "2027-01-07",
++                "prestito_id": 120,
++                "eliminabile": False,
++            },
++            {
++                "id": 32,
++                "codice_inventario": "INV-0032",
++                "stato": "RISERVATA",
++                "persona": {"id": 9, "nome": "Luca", "cognome": "Neri"},
++                "scadenza": "2026-12-26",
++                "prestito_id": None,
++                "eliminabile": False,
++            },
++            {
++                "id": 33,
++                "codice_inventario": "INV-0033",
++                "stato": "IN_PRESTITO",
++                "persona": {"id": 11, "nome": "Sara", "cognome": "Galli"},
++                "scadenza": "2026-12-21",
++                "prestito_id": 98,
++                "eliminabile": False,
++            },
++        ],
++        "coda": [
++            {
++                "prenotazione_id": 55,
++                "posizione": 1,
++                "persona": {"id": 12, "nome": "Paolo", "cognome": "Riva"},
++                "creata_il": "2026-12-22T10:15:00+01:00",
++            }
++        ],
++    }
++
++
++def test_persona_e_scadenza_solo_per_copie_in_prestito_o_riservate(app, client):
++    salva(app, Attrezzatura(id=7, **PROIETTORE), persona(1), persona(2), persona(3))
++    copia(app, 1, codice="a-mai-usata")
++    copia(app, 2, codice="B-restituita")
++    copia(app, 3, codice="c-ritirata", fine=date(2026, 12, 20))
++    copia(app, 4, codice="D-prestata")
++    copia(app, 5, codice="e-riservata")
++    # Storico chiuso su copie oggi libere o ritirate: non deve comparire.
++    prestito(app, 1, 2, 1, date(2026, 12, 15), restituito=date(2026, 12, 10))
++    prenotazione(app, 1, 2, "ANNULLATA")
++    riserva(app, 1, 3, stato="ANNULLATA")
++    prestito(app, 2, 4, 1, date(2027, 1, 7))
++    prenotazione(app, 2, 3, "RISERVATA")
++    riserva(app, 2, 5)
++
++    copie = client.get(f"{BASE}/7").json()["copie"]
++
++    assert [
++        (
++            c["stato"],
++            c["persona"] and c["persona"]["id"],
++            c["scadenza"],
++            c["prestito_id"],
++            c["eliminabile"],
++        )
++        for c in copie
++    ] == [
++        ("DISPONIBILE", None, None, None, True),
++        ("DISPONIBILE", None, None, None, False),
++        ("FUORI_SERVIZIO", None, None, None, False),
++        ("IN_PRESTITO", 1, "2027-01-07", 2, False),
++        ("RISERVATA", 3, "2026-12-26", None, False),
++    ]
++
++
++def test_dettaglio_coda_per_data_e_id_e_fuso_estivo(app, client):
++    salva(app, Attrezzatura(id=7, **PROIETTORE), persona(1), persona(2), persona(3))
++    estate = datetime(2026, 7, 1, 8, tzinfo=UTC)
++    prenotazione(app, 3, 1, "IN_ATTESA", creata_il=estate)
++    prenotazione(app, 1, 2, "IN_ATTESA")
++    prenotazione(app, 2, 3, "IN_ATTESA", creata_il=estate)
++
++    coda = client.get(f"{BASE}/7").json()["coda"]
++
++    assert [(v["prenotazione_id"], v["posizione"]) for v in coda] == [
++        (2, 1),
++        (3, 2),
++        (1, 3),
++    ]
++    assert coda[0]["creata_il"] == "2026-07-01T10:00:00+02:00"
++
++
++def test_dettaglio_senza_copie_ne_coda(app, client):
++    salva(app, Attrezzatura(id=7, **PROIETTORE))
++
++    dettaglio = client.get(f"{BASE}/7").json()
++
++    assert dettaglio["copie"] == dettaglio["coda"] == []
++    assert set(dettaglio["conteggi"].values()) == {0}
++
++
++# DELETE /api/attrezzature/{id}
++
++
++def test_eliminazione(app, client):
++    salva(app, Attrezzatura(id=8, **PROIETTORE))
++
++    risposta = client.delete(f"{BASE}/8")
++
++    assert risposta.status_code == 204
++    assert risposta.content == b""
++    errore(client.get(f"{BASE}/8"), 404, "ATTREZZATURA_NON_TROVATA")
++
++
++@pytest.mark.parametrize(
++    ("copie", "prestiti", "prenotazioni", "motivi"),
++    [
++        (True, False, False, ["HA_COPIE"]),
++        (True, True, False, ["HA_COPIE", "HA_PRESTITI"]),
++        (False, False, True, ["HA_PRENOTAZIONI"]),
++        (True, True, True, ["HA_COPIE", "HA_PRESTITI", "HA_PRENOTAZIONI"]),
++    ],
++)
++def test_attrezzatura_non_eliminabile(
++    app, client, copie, prestiti, prenotazioni, motivi
++):
++    salva(app, Attrezzatura(id=7, **PROIETTORE), persona(1))
++    # Anche copie ritirate, prestiti restituiti e prenotazioni chiuse contano.
++    if copie:
++        copia(app, 1, fine=date(2026, 12, 20))
++    if prestiti:
++        prestito(app, 1, 1, 1, date(2026, 12, 15), restituito=date(2026, 12, 10))
++    if prenotazioni:
++        prenotazione(app, 1, 1, "ANNULLATA")
++
++    risposta = client.delete(f"{BASE}/7")
++
++    dettagli = errore(risposta, 409, "ATTREZZATURA_NON_ELIMINABILE")
++    assert dettagli == [{"motivo": motivo} for motivo in motivi]
++    assert quante(app) == 1
++
++
++# 404 e identificativi non validi
++
++
++@pytest.mark.parametrize("metodo", ["GET", "PUT", "DELETE"])
++def test_attrezzatura_non_trovata(client, metodo):
++    risposta = client.request(metodo, f"{BASE}/999", json=PROIETTORE)
++
++    errore(risposta, 404, "ATTREZZATURA_NON_TROVATA")
++
++
++@pytest.mark.parametrize("id_", ["abc", "0", "-1", str(2**63)])
++@pytest.mark.parametrize("metodo", ["GET", "PUT", "DELETE"])
++def test_identificativo_non_valido(client, metodo, id_):
++    risposta = client.request(metodo, f"{BASE}/{id_}", json=PROIETTORE)
++
++    assert campi_non_validi(risposta) == ["attrezzatura_id"]

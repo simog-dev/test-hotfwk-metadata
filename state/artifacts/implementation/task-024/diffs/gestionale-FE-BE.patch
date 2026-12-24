@@ -1,0 +1,462 @@
+diff --git a/.dockerignore b/.dockerignore
+new file mode 100644
+index 0000000..e5bfccc
+--- /dev/null
++++ b/.dockerignore
+@@ -0,0 +1,6 @@
++# Si esclude tutto: nell'immagine non possono finire `.env`, secret o database.
++*
++!pyproject.toml
++!app
++**/__pycache__
++**/*.pyc
+diff --git a/.gitignore b/.gitignore
+index 9db2bb3..8b8d01d 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -3,3 +3,6 @@ __pycache__/
+ .pytest_cache/
+ *.egg-info/
+ build/
++.env
++secrets/
++backup/
+diff --git a/Dockerfile b/Dockerfile
+new file mode 100644
+index 0000000..dfca301
+--- /dev/null
++++ b/Dockerfile
+@@ -0,0 +1,22 @@
++FROM python:3.12-slim
++
++ENV PYTHONDONTWRITEBYTECODE=1 \
++    PYTHONUNBUFFERED=1
++
++WORKDIR /app
++
++# Il pacchetto include i file statici (pyproject.toml, `package-data`).
++COPY pyproject.toml ./
++COPY app ./app
++RUN pip install --no-cache-dir . && rm -rf build ./*.egg-info
++
++# Un volume vuoto montato su /data eredita proprietario e permessi della cartella.
++RUN useradd --uid 10001 --no-create-home app \
++    && install -d -o app -g app -m 0700 /data
++
++USER 10001
++
++EXPOSE 8000
++
++# Un solo worker: sessioni e tentativi di login sono in memoria (specifica §1.3).
++CMD ["uvicorn", "--factory", "app.main:create_app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]
+diff --git a/README.md b/README.md
+index f3d27ee..a305333 100644
+--- a/README.md
++++ b/README.md
+@@ -1,5 +1,101 @@
+ # Gestionale prestito attrezzature
+ 
++## Avvio con Docker Compose
++
++Richiede Docker con Compose. Il volume dei dati si crea una volta sola:
++
++```sh
++docker volume create gestionale-data
++mkdir -m 700 secrets
++printf '%s' admin > secrets/admin_username
++read -rs PASSWORD && printf '%s' "$PASSWORD" > secrets/admin_password; unset PASSWORD
++chmod 444 secrets/*
++docker compose -f docker-compose.yml -f docker-compose.secrets.yml up -d --build
++```
++
++L'applicazione risponde su <http://localhost:8000/login>. I file in `secrets/` devono
++essere leggibili dall'utente del container (UID 10001, non root): per questo sono `444`,
++protetti sull'host dai permessi `700` della cartella. `secrets/` e `.env` sono ignorati
++da git e l'immagine non li contiene. Per usare file in altri percorsi impostare
++`ADMIN_USERNAME_SECRET` e `ADMIN_PASSWORD_SECRET`.
++
++In alternativa, senza file, le credenziali si passano come variabili d'ambiente
++(restano visibili con `docker inspect`), nella shell o in un file `.env`:
++
++```sh
++ADMIN_USERNAME=admin ADMIN_PASSWORD='...' docker compose up -d --build
++```
++
++Senza credenziali il container termina; il motivo è in `docker compose logs`.
++
++Negli altri comandi `docker compose` di questa pagina, chi usa i secret ripete i due `-f`
++quando il comando crea il container (`up`).
++
++## Configurazione
++
++| Variabile | Default | Significato |
++|---|---|---|
++| `ADMIN_USERNAME` o `ADMIN_USERNAME_FILE` | obbligatoria | Username dell'amministratore |
++| `ADMIN_PASSWORD` o `ADMIN_PASSWORD_FILE` | obbligatoria | Password dell'amministratore |
++| `APP_TIMEZONE` | `Europe/Rome` | Fuso orario IANA |
++| `COOKIE_SECURE` | `false` | `true` se l'applicazione è servita in HTTPS |
++| `SESSION_IDLE_MINUTES` | `30` | Scadenza della sessione per inattività |
++| `SESSION_MAX_HOURS` | `8` | Durata massima della sessione |
++| `DATABASE_PATH` | `/data/app.db` | File del database; fuori da `/data` i dati non persistono |
++
++Di ogni credenziale va impostata una sola delle due varianti. Le variabili `_FILE`
++indicano un percorso **dentro il container**.
++
++Solo per Compose:
++
++| Variabile | Default | Significato |
++|---|---|---|
++| `APP_BIND` | `0.0.0.0` | Indirizzo dell'host su cui è pubblicata la porta |
++| `APP_PORT` | `8000` | Porta sull'host |
++| `DATA_VOLUME` | `gestionale-data` | Nome del volume dei dati |
++| `APP_IMAGE` | `gestionale-prestito-attrezzature` | Nome dell'immagine |
++
++## Riavvio
++
++Sessioni e conteggio dei login falliti sono in memoria: un riavvio o la ricreazione del
++container **chiude tutte le sessioni** e bisogna rifare il login. I dati restano sul volume.
++Per lo stesso motivo il server gira con un solo worker e il servizio non va replicato.
++
++Non è impostata una politica di riavvio automatico: dopo un riavvio dell'host, rieseguire
++`docker compose up -d`.
++
++## Backup e ripristino del volume
++
++Fermare il container prima della copia, così il database è coerente:
++
++```sh
++docker compose stop
++mkdir -p backup
++docker run --rm -v gestionale-data:/data:ro -v "$PWD/backup":/backup \
++    python:3.12-slim tar czf /backup/data.tgz -C /data .
++docker compose start
++```
++
++Il ripristino **sostituisce tutto il contenuto del volume** con quello dell'archivio:
++
++```sh
++docker compose stop
++docker run --rm -v gestionale-data:/data -v "$PWD/backup":/backup:ro \
++    python:3.12-slim sh -c 'find /data -mindepth 1 -delete && tar xzf /backup/data.tgz -C /data'
++docker compose start
++```
++
++L'archivio contiene i dati personali registrati: conservarlo in un luogo protetto.
++
++## HTTPS
++
++Il container parla solo HTTP. Fuori da una rete fidata va messo dietro un reverse proxy
++che termini TLS, impostando `COOKIE_SECURE=true` (il cookie di sessione viaggia solo in
++HTTPS) e, se il proxy è sullo stesso host, `APP_BIND=127.0.0.1`. Con `COOKIE_SECURE=true`
++il login via HTTP non funziona.
++
++## Sviluppo
++
+ Richiede Python 3.12.
+ 
+ ```sh
+@@ -8,7 +104,10 @@ pip install -e ".[test]"
+ pytest
+ ```
+ 
+-Avvio (le variabili di configurazione sono descritte nella specifica, §1.5):
++I test marcati `docker` costruiscono l'immagine e avviano dei container: sono saltati se
++`docker compose` non è disponibile (`pytest -m "not docker"` li esclude).
++
++Avvio senza container (le variabili di configurazione sono descritte nella specifica, §1.5):
+ 
+ ```sh
+ ADMIN_USERNAME=admin ADMIN_PASSWORD_FILE=/percorso/password \
+diff --git a/docker-compose.secrets.yml b/docker-compose.secrets.yml
+new file mode 100644
+index 0000000..a0c7133
+--- /dev/null
++++ b/docker-compose.secrets.yml
+@@ -0,0 +1,17 @@
++# Credenziali da file, montati in /run/secrets (vedi README).
++services:
++  gestionale:
++    environment:
++      ADMIN_USERNAME: ""
++      ADMIN_USERNAME_FILE: /run/secrets/admin_username
++      ADMIN_PASSWORD: ""
++      ADMIN_PASSWORD_FILE: /run/secrets/admin_password
++    secrets:
++      - admin_username
++      - admin_password
++
++secrets:
++  admin_username:
++    file: ${ADMIN_USERNAME_SECRET:-./secrets/admin_username}
++  admin_password:
++    file: ${ADMIN_PASSWORD_SECRET:-./secrets/admin_password}
+diff --git a/docker-compose.yml b/docker-compose.yml
+new file mode 100644
+index 0000000..1e1be7f
+--- /dev/null
++++ b/docker-compose.yml
+@@ -0,0 +1,25 @@
++services:
++  gestionale:
++    build: .
++    image: ${APP_IMAGE:-gestionale-prestito-attrezzature}
++    ports:
++      - "${APP_BIND:-0.0.0.0}:${APP_PORT:-8000}:8000"
++    environment:
++      # Specifica §1.5. Una variabile vuota equivale a una variabile assente.
++      ADMIN_USERNAME: ${ADMIN_USERNAME:-}
++      ADMIN_USERNAME_FILE: ${ADMIN_USERNAME_FILE:-}
++      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
++      ADMIN_PASSWORD_FILE: ${ADMIN_PASSWORD_FILE:-}
++      APP_TIMEZONE: ${APP_TIMEZONE:-}
++      COOKIE_SECURE: ${COOKIE_SECURE:-}
++      SESSION_IDLE_MINUTES: ${SESSION_IDLE_MINUTES:-}
++      SESSION_MAX_HOURS: ${SESSION_MAX_HOURS:-}
++      DATABASE_PATH: ${DATABASE_PATH:-/data/app.db}
++    volumes:
++      - data:/data
++
++volumes:
++  data:
++    # Creato a mano (`docker volume create`): `docker compose down -v` non lo elimina.
++    external: true
++    name: ${DATA_VOLUME:-gestionale-data}
+diff --git a/pyproject.toml b/pyproject.toml
+index 8125bc0..557de8c 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -31,3 +31,4 @@ app = ["static/**/*"]
+ [tool.pytest.ini_options]
+ testpaths = ["tests"]
+ pythonpath = ["."]
++markers = ["docker: richiede Docker con Compose; saltato se non disponibile"]
+diff --git a/tests/test_task_024.py b/tests/test_task_024.py
+new file mode 100644
+index 0000000..6cb1a7d
+--- /dev/null
++++ b/tests/test_task_024.py
+@@ -0,0 +1,224 @@
++"""Test di accettazione del task-024: container unico con Docker Compose."""
++
++import json
++import os
++import re
++import shutil
++import socket
++import subprocess
++import time
++import urllib.error
++import urllib.request
++import uuid
++from http.cookiejar import CookieJar
++from pathlib import Path
++
++import pytest
++
++from tests.conftest import CONFIG_VARIABLES
++
++ROOT = Path(__file__).parent.parent
++SERVIZIO = "gestionale"
++PASSWORD = "una-password-lunga"
++
++
++def test_il_comando_di_avvio_usa_un_solo_worker():
++    dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
++    comandi = re.findall(r"^CMD\s+(\[.*\])\s*$", dockerfile, re.MULTILINE)
++    assert len(comandi) == 1
++    comando = json.loads(comandi[0])
++    assert comando[0] == "uvicorn"
++    assert comando.count("--workers") == 1
++    assert comando[comando.index("--workers") + 1] == "1"
++    assert not re.search(r"^ENTRYPOINT\b", dockerfile, re.MULTILINE)
++
++    # Compose non sostituisce il comando, non replica il servizio e ne ha uno solo.
++    for file in ROOT.glob("docker-compose*.yml"):
++        compose = file.read_text(encoding="utf-8")
++        assert not re.search(
++            r"^\s+(command|entrypoint|replicas|scale):", compose, re.MULTILINE
++        )
++        servizi = re.search(r"^services:\n((?:[ \t].*\n|\n)+)", compose, re.MULTILINE)
++        assert re.findall(r"^  (\S+):", servizi[1], re.MULTILINE) == [SERVIZIO]
++
++
++def _esegui(*comando, env=None, verifica=True):
++    esito = subprocess.run(
++        comando, cwd=ROOT, env=env, capture_output=True, text=True, timeout=600
++    )
++    if verifica:
++        assert esito.returncode == 0, f"{comando}\n{esito.stdout}\n{esito.stderr}"
++    return esito
++
++
++@pytest.fixture(scope="module")
++def immagine():
++    """Nome dell'immagine di prova, rimossa alla fine."""
++    if shutil.which("docker") is None or _esegui(
++        "docker", "compose", "version", verifica=False
++    ).returncode:
++        pytest.skip("Docker con Compose non è disponibile")
++    nome = f"gestionale-test-{uuid.uuid4().hex[:8]}"
++    yield nome
++    _esegui("docker", "image", "rm", "--force", nome, verifica=False)
++
++
++class Progetto:
++    """Progetto Compose isolato: nome, porta e volume non toccano quelli reali."""
++
++    def __init__(self, immagine, env_file):
++        self.nome = f"gestionale-test-{uuid.uuid4().hex[:8]}"
++        self.volume = f"{self.nome}-data"
++        with socket.socket() as libera:
++            libera.bind(("127.0.0.1", 0))
++            porta = libera.getsockname()[1]
++        self.url = f"http://127.0.0.1:{porta}"
++        escluse = (*CONFIG_VARIABLES, "COMPOSE_FILE", "COMPOSE_PROJECT_NAME")
++        self.env = {k: v for k, v in os.environ.items() if k not in escluse}
++        self.env.update(
++            APP_IMAGE=immagine,
++            APP_BIND="127.0.0.1",
++            APP_PORT=str(porta),
++            DATA_VOLUME=self.volume,
++        )
++        self.file = ["docker-compose.yml"]
++        # Un eventuale `.env` dello sviluppatore non deve entrare nei test.
++        self.env_file = env_file
++
++    def compose(self, *argomenti, verifica=True):
++        file = [voce for nome in self.file for voce in ("-f", nome)]
++        return _esegui(
++            "docker", "compose", "--env-file", str(self.env_file), "-p", self.nome,
++            *file, *argomenti, env=self.env, verifica=verifica,
++        )
++
++    def container(self):
++        ids = _esegui(
++            "docker", "ps", "--all", "--quiet",
++            "--filter", f"label=com.docker.compose.project={self.nome}",
++        ).stdout.split()
++        assert len(ids) == 1
++        return ids[0]
++
++
++@pytest.fixture
++def progetto(immagine, tmp_path):
++    env_file = tmp_path / "compose.env"
++    env_file.touch()
++    progetto = Progetto(immagine, env_file)
++    _esegui("docker", "volume", "create", progetto.volume)
++    try:
++        yield progetto
++    finally:
++        progetto.compose("down", verifica=False)
++        _esegui("docker", "volume", "rm", "--force", progetto.volume, verifica=False)
++
++
++def _client():
++    """Client HTTP con cookie, che ignora gli eventuali proxy dell'ambiente."""
++    return urllib.request.build_opener(
++        urllib.request.ProxyHandler({}),
++        urllib.request.HTTPCookieProcessor(CookieJar()),
++    )
++
++
++def _richiesta(client, url, corpo=None, intestazioni=()):
++    richiesta = urllib.request.Request(url, headers=dict(intestazioni))
++    if corpo is not None:
++        richiesta.data = json.dumps(corpo).encode()
++        richiesta.add_header("Content-Type", "application/json")
++    try:
++        with client.open(richiesta, timeout=10) as risposta:
++            return risposta.status, json.load(risposta)
++    except urllib.error.HTTPError as errore:
++        return errore.code, json.load(errore)
++
++
++def _attendi_avvio(progetto):
++    scadenza = time.monotonic() + 60
++    while True:
++        try:
++            return _richiesta(_client(), f"{progetto.url}/api/auth/session")
++        except OSError:
++            if time.monotonic() > scadenza:
++                pytest.fail(progetto.compose("logs", verifica=False).stdout)
++            time.sleep(0.5)
++
++
++def _login(progetto):
++    client = _client()
++    stato, corpo = _richiesta(
++        client,
++        f"{progetto.url}/api/auth/login",
++        {"username": "admin", "password": PASSWORD},
++    )
++    assert stato == 200
++    return client, {"X-CSRF-Token": corpo["csrf_token"]}
++
++
++@pytest.mark.docker
++def test_build_e_avvio_con_compose(progetto):
++    progetto.env.update(ADMIN_USERNAME="admin", ADMIN_PASSWORD=PASSWORD)
++    progetto.compose("up", "-d", "--build")
++
++    stato, corpo = _attendi_avvio(progetto)
++
++    assert stato == 401
++    assert corpo["error"]["code"] == "NON_AUTENTICATO"
++    utente = _esegui("docker", "exec", progetto.container(), "id", "-u").stdout.strip()
++    assert utente != "0"
++
++
++@pytest.mark.docker
++def test_il_database_sta_sul_volume_e_sopravvive_alla_ricreazione(
++    progetto, immagine, tmp_path
++):
++    # Con i secret su file, per provare anche le varianti `_FILE` nel container.
++    for nome, valore in (("username", "admin"), ("password", PASSWORD)):
++        file = tmp_path / nome
++        file.write_text(valore, encoding="utf-8")
++        file.chmod(0o444)
++        progetto.env[f"ADMIN_{nome.upper()}_SECRET"] = str(file)
++    progetto.file.append("docker-compose.secrets.yml")
++    progetto.compose("up", "-d", "--build")
++    _attendi_avvio(progetto)
++    client, csrf = _login(progetto)
++    stato, _ = _richiesta(
++        client,
++        f"{progetto.url}/api/attrezzature",
++        {"codice": "PRJ-01", "nome": "Proiettore"},
++        csrf,
++    )
++    assert stato == 201
++    primo = progetto.container()
++
++    progetto.compose("down")
++
++    # Il file si vede montando il solo volume, senza il container dell'applicazione.
++    _esegui(
++        "docker", "run", "--rm", "--volume", f"{progetto.volume}:/volume:ro",
++        immagine, "python", "-c",
++        "import pathlib; assert pathlib.Path('/volume/app.db').stat().st_size > 0",
++    )
++
++    progetto.compose("up", "-d")
++    _attendi_avvio(progetto)
++    assert progetto.container() != primo
++    client, _ = _login(progetto)
++    stato, elenco = _richiesta(client, f"{progetto.url}/api/attrezzature")
++    assert stato == 200
++    assert [voce["codice"] for voce in elenco["items"]] == ["PRJ-01"]
++
++
++@pytest.mark.docker
++def test_senza_credenziali_il_container_termina_con_un_messaggio(progetto):
++    progetto.compose("up", "-d", "--build")
++    container = progetto.container()
++
++    codice = _esegui("docker", "wait", container).stdout.strip()
++
++    assert codice != "0"
++    log = _esegui("docker", "logs", container)
++    assert (
++        "ADMIN_USERNAME (o ADMIN_USERNAME_FILE) è obbligatoria" in log.stdout + log.stderr
++    )

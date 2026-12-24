@@ -1,0 +1,537 @@
+diff --git a/app/domain/utilizzo.py b/app/domain/utilizzo.py
+new file mode 100644
+index 0000000..d2469c4
+--- /dev/null
++++ b/app/domain/utilizzo.py
+@@ -0,0 +1,27 @@
++"""Calcoli del report di utilizzo (BR-42..BR-44), in memoria e senza database."""
++
++from collections.abc import Iterable
++from datetime import date
++from decimal import ROUND_HALF_UP, Decimal
++
++
++def giorni_unione(
++    intervalli: Iterable[tuple[date, date]], dal: date, al: date
++) -> int:
++    """Giorni di [dal, al] coperti da almeno un intervallo, estremi inclusi."""
++    totale = 0
++    # Primo giorno non ancora contato; gli ordinali non escono mai da `date`.
++    libero = dal.toordinal()
++    for inizio, fine in sorted(intervalli):
++        primo = max(inizio.toordinal(), libero)
++        ultimo = min(fine, al).toordinal()
++        if primo <= ultimo:
++            totale += ultimo - primo + 1
++            libero = ultimo + 1
++    return totale
++
++
++def tasso_percentuale(giorni_prestito: int, giorni_servizio: int) -> float:
++    """Percentuale a una cifra decimale, con mezzo per eccesso."""
++    tasso = Decimal(giorni_prestito * 100) / Decimal(giorni_servizio)
++    return float(tasso.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
+diff --git a/app/main.py b/app/main.py
+index ae18d65..1eb9d52 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -14,7 +14,15 @@ from app.config import Settings, load_settings
+ from app.db import create_db_engine, init_schema
+ from app.errors import register_error_handlers
+ from app.protezione import Protezione
+-from app.routers import attrezzature, auth, copie, persone, prenotazioni, prestiti
++from app.routers import (
++    attrezzature,
++    auth,
++    copie,
++    persone,
++    prenotazioni,
++    prestiti,
++    report,
++)
+ from app.services.autenticazione import Autenticazione, Sessioni
+ from app.services.riserve import allinea
+ 
+@@ -65,6 +73,7 @@ def create_app(settings: Settings | None = None, clock: Clock | None = None) ->
+     app.include_router(copie.router)
+     app.include_router(prestiti.router)
+     app.include_router(prenotazioni.router)
++    app.include_router(report.router)
+     app.add_api_route("/login", _pagina_login, methods=["GET", "HEAD"])
+     app.mount("/static", StaticFiles(directory=_STATIC), name="static")
+     return app
+diff --git a/app/routers/report.py b/app/routers/report.py
+new file mode 100644
+index 0000000..eef05ad
+--- /dev/null
++++ b/app/routers/report.py
+@@ -0,0 +1,45 @@
++"""Endpoint dei report (specifica §2.9)."""
++
++from datetime import date
++from typing import Annotated
++
++from fastapi import APIRouter, Query, Request
++from pydantic import BaseModel
++
++from app.schemas import DataISO, Schema
++from app.services import report
++from app.uow import UnitaDiLavoro
++
++
++class IntervalloReport(Schema):
++    dal: DataISO
++    al: DataISO
++
++
++class RigaUtilizzo(BaseModel):
++    attrezzatura_id: int
++    codice: str
++    nome: str
++    prestiti_iniziati: int
++    giorni_copia_prestito: int
++    giorni_copia_servizio: int
++    tasso_utilizzo: float
++
++
++class ReportUtilizzo(BaseModel):
++    dal: date
++    al: date
++    righe: list[RigaUtilizzo]
++
++
++router = APIRouter(prefix="/api/report")
++
++
++@router.get("/utilizzo", response_model=ReportUtilizzo)
++def utilizzo(
++    intervallo: Annotated[IntervalloReport, Query()],
++    request: Request,
++    session: UnitaDiLavoro,
++):
++    oggi = request.app.state.clock.oggi()
++    return report.utilizzo(session, intervallo.dal, intervallo.al, oggi)
+diff --git a/app/schemas.py b/app/schemas.py
+index 2cc6c4c..9aa730a 100644
+--- a/app/schemas.py
++++ b/app/schemas.py
+@@ -4,16 +4,20 @@ I tipi dei campi tolgono da sé gli spazi esterni: valgono allo stesso modo nell
+ richieste API e nell'importazione (BR-31).
+ """
+ 
++import re
++from datetime import date
+ from typing import Annotated, Any
+ 
+ from pydantic import (
+     AfterValidator,
+     BaseModel,
++    BeforeValidator,
+     ConfigDict,
+     StringConstraints,
+     ValidationInfo,
+     field_validator,
+ )
++from pydantic_core import PydanticCustomError
+ 
+ 
+ class SenzaStrip:
+@@ -38,6 +42,17 @@ class Schema(BaseModel):
+         return valore
+ 
+ 
++def _solo_iso(valore: Any) -> Any:
++    # Da sé Pydantic accetterebbe anche timestamp e istanti a mezzanotte.
++    if isinstance(valore, str) and not re.fullmatch(r"\d{4}-\d{2}-\d{2}", valore):
++        raise PydanticCustomError("date_parsing", "Data non valida")
++    return valore
++
++
++# Data `AAAA-MM-GG` (§2.1).
++DataISO = Annotated[date, BeforeValidator(_solo_iso)]
++
++
+ def _testo(minimo: int, massimo: int) -> StringConstraints:
+     return StringConstraints(
+         strip_whitespace=True, min_length=minimo, max_length=massimo
+diff --git a/app/services/report.py b/app/services/report.py
+new file mode 100644
+index 0000000..978c7c8
+--- /dev/null
++++ b/app/services/report.py
+@@ -0,0 +1,111 @@
++"""Report di utilizzo (specifica §2.9, BR-40..BR-45)."""
++
++from collections import Counter, defaultdict
++from datetime import date
++from fractions import Fraction
++
++from sqlalchemy import or_, select
++from sqlalchemy.orm import Session
++
++from app.domain.errors import RegolaViolata
++from app.domain.utilizzo import giorni_unione, tasso_percentuale
++from app.models import Attrezzatura, Copia, PeriodoServizio, Prestito
++
++
++def utilizzo(session: Session, dal: date, al: date, oggi: date) -> dict:
++    """Una riga per attrezzatura con giorni in servizio, con tre query (BR-52)."""
++    if dal > al or al > oggi:
++        raise RegolaViolata(
++            "INTERVALLO_NON_VALIDO",
++            "L'intervallo non è valido: 'dal' non può seguire 'al' "
++            "e 'al' non può essere futura.",
++        )
++
++    # Per copia: (attrezzatura_id, copia_id). Le fini aperte valgono `al`, che non
++    # supera oggi: equivale a chiuderle oggi e intersecare con [dal, al].
++    in_prestito: defaultdict[tuple[int, int], list] = defaultdict(list)
++    in_servizio: defaultdict[tuple[int, int], list] = defaultdict(list)
++    iniziati: Counter[int] = Counter()
++
++    prestiti = (
++        select(
++            Copia.attrezzatura_id,
++            Copia.id,
++            Prestito.data_inizio,
++            Prestito.data_restituzione,
++        )
++        .join(Copia, Copia.id == Prestito.copia_id)
++        .where(
++            Prestito.data_inizio <= al,
++            or_(
++                Prestito.data_restituzione.is_(None),
++                Prestito.data_restituzione >= dal,
++            ),
++        )
++    )
++    for attrezzatura_id, copia_id, inizio, fine in session.execute(prestiti):
++        chiave = attrezzatura_id, copia_id
++        in_prestito[chiave].append((inizio, fine or al))
++        # Un giorno di prestito conta anche come giorno di servizio (BR-43).
++        in_servizio[chiave].append((inizio, fine or al))
++        if inizio >= dal:
++            iniziati[attrezzatura_id] += 1
++
++    periodi = (
++        select(
++            Copia.attrezzatura_id,
++            Copia.id,
++            PeriodoServizio.data_inizio,
++            PeriodoServizio.data_fine,
++        )
++        .join(Copia, Copia.id == PeriodoServizio.copia_id)
++        .where(
++            PeriodoServizio.data_inizio <= al,
++            or_(
++                PeriodoServizio.data_fine.is_(None),
++                PeriodoServizio.data_fine >= dal,
++            ),
++        )
++    )
++    for attrezzatura_id, copia_id, inizio, fine in session.execute(periodi):
++        in_servizio[attrezzatura_id, copia_id].append((inizio, fine or al))
++
++    giorni_prestito: Counter[int] = Counter()
++    giorni_servizio: Counter[int] = Counter()
++    for chiave, intervalli in in_servizio.items():
++        attrezzatura_id = chiave[0]
++        giorni_servizio[attrezzatura_id] += giorni_unione(intervalli, dal, al)
++        giorni_prestito[attrezzatura_id] += giorni_unione(
++            in_prestito.get(chiave, []), dal, al
++        )
++
++    # Tutte, non `IN (...)`: così non c'è limite al numero di parametri.
++    # Senza giorni di servizio l'attrezzatura è esclusa (BR-44).
++    attrezzature = [
++        a for a in session.scalars(select(Attrezzatura)) if giorni_servizio[a.id]
++    ]
++    # Sul tasso esatto, non su quello arrotondato (BR-45).
++    attrezzature.sort(
++        key=lambda a: (
++            -Fraction(giorni_prestito[a.id], giorni_servizio[a.id]),
++            a.codice_norm,
++        )
++    )
++    return {
++        "dal": dal,
++        "al": al,
++        "righe": [
++            {
++                "attrezzatura_id": a.id,
++                "codice": a.codice,
++                "nome": a.nome,
++                "prestiti_iniziati": iniziati[a.id],
++                "giorni_copia_prestito": giorni_prestito[a.id],
++                "giorni_copia_servizio": giorni_servizio[a.id],
++                "tasso_utilizzo": tasso_percentuale(
++                    giorni_prestito[a.id], giorni_servizio[a.id]
++                ),
++            }
++            for a in attrezzature
++        ],
++    }
+diff --git a/tests/test_task_017.py b/tests/test_task_017.py
+new file mode 100644
+index 0000000..8c0b9ea
+--- /dev/null
++++ b/tests/test_task_017.py
+@@ -0,0 +1,258 @@
++"""Test di accettazione del task-017: report di utilizzo (specifica §2.9, §5.6)."""
++
++from datetime import date, timedelta
++from itertools import count
++
++import pytest
++from sqlalchemy import event
++from sqlalchemy.orm import Session
++
++from app.models import Attrezzatura, Copia, PeriodoServizio, Persona, Prestito
++
++URL = "/api/report/utilizzo"
++# La data corrente del clock dei test è il 24/12/2026.
++OGGI = date(2026, 12, 24)
++DAL = date(2026, 12, 1)
++
++_progressivo = count(1)
++
++
++def g(giorno):
++    return date(2026, 12, giorno)
++
++
++@pytest.fixture
++def client(client_autenticato):
++    return client_autenticato
++
++
++@pytest.fixture
++def db(app, client):
++    """Sessione per preparare i dati, a schema già creato."""
++    with Session(app.state.engine, expire_on_commit=False) as session:
++        yield session
++
++
++def salva(db, entita):
++    db.add(entita)
++    db.commit()
++    return entita
++
++
++def attrezzatura(db, codice=None):
++    codice = codice or f"ATT-{next(_progressivo)}"
++    return salva(db, Attrezzatura(codice=codice, nome=f"Nome {codice}"))
++
++
++def copia(db, cosa, *periodi):
++    """Copia con i periodi `(inizio, fine)`; senza periodi è sempre in servizio."""
++    nuova = salva(
++        db,
++        Copia(attrezzatura_id=cosa.id, codice_inventario=f"INV-{next(_progressivo)}"),
++    )
++    for inizio, fine in periodi or [(date(2026, 1, 1), None)]:
++        motivo = "RITIRATA" if fine else None
++        salva(
++            db,
++            PeriodoServizio(
++                copia_id=nuova.id, data_inizio=inizio, data_fine=fine, motivo_fine=motivo
++            ),
++        )
++    return nuova
++
++
++def prestito(db, oggetto, inizio, restituzione=None):
++    email = f"p{next(_progressivo)}@example.org"
++    chi = salva(db, Persona(nome="Anna", cognome="Verdi", email=email))
++    salva(
++        db,
++        Prestito(
++            persona_id=chi.id,
++            copia_id=oggetto.id,
++            data_inizio=inizio,
++            scadenza=inizio + timedelta(days=14),
++            data_restituzione=restituzione,
++            esito="REGOLARE" if restituzione else None,
++        ),
++    )
++
++
++def report(client, dal=DAL, al=OGGI):
++    risposta = client.get(URL, params={"dal": str(dal), "al": str(al)})
++    assert risposta.status_code == 200, risposta.text
++    return risposta.json()
++
++
++def numeri(riga):
++    return (
++        riga["prestiti_iniziati"],
++        riga["giorni_copia_prestito"],
++        riga["giorni_copia_servizio"],
++        riga["tasso_utilizzo"],
++    )
++
++
++def unica_riga(client, dal=DAL, al=OGGI):
++    (riga,) = report(client, dal, al)["righe"]
++    return numeri(riga)
++
++
++def test_esempio_della_specifica(db, client):
++    proiettore = attrezzatura(db, "PRJ-01")
++    oggetto = copia(db, proiettore)
++    prestito(db, oggetto, g(1), g(5))
++    prestito(db, oggetto, g(5), g(8))
++
++    assert report(client) == {
++        "dal": "2026-12-01",
++        "al": "2026-12-24",
++        "righe": [
++            {
++                "attrezzatura_id": proiettore.id,
++                "codice": "PRJ-01",
++                "nome": "Nome PRJ-01",
++                "prestiti_iniziati": 2,
++                "giorni_copia_prestito": 8,
++                "giorni_copia_servizio": 24,
++                "tasso_utilizzo": 33.3,
++            }
++        ],
++    }
++
++
++def test_estremi_inclusi_nell_intervallo(db, client):
++    oggetto = copia(db, attrezzatura(db))
++    prestito(db, oggetto, date(2026, 11, 1), date(2026, 11, 30))  # fuori
++    prestito(db, oggetto, date(2026, 11, 30), g(10))  # iniziato prima di `dal`
++    prestito(db, oggetto, g(20), g(22))  # inizia in `al`
++    prestito(db, oggetto, g(23), g(23))  # dopo `al`
++
++    assert unica_riga(client, g(10), g(20)) == (1, 2, 11, 18.2)
++    assert unica_riga(client, g(20), g(20)) == (1, 1, 1, 100.0)
++
++
++def test_prestito_aperto_fino_a_oggi(db, client):
++    prestito(db, copia(db, attrezzatura(db)), g(20))
++
++    assert unica_riga(client) == (1, 5, 24, 20.8)
++    assert unica_riga(client, DAL, g(21)) == (1, 2, 21, 9.5)
++
++
++def test_periodo_aperto_e_periodo_chiuso(db, client):
++    cosa = attrezzatura(db)
++    copia(db, cosa, (g(15), None))  # 10 giorni
++    copia(db, cosa, (date(2026, 1, 1), g(3)))  # 3 giorni
++
++    assert unica_riga(client) == (0, 0, 13, 0.0)
++
++
++def test_ritirata_e_riattivata_lo_stesso_giorno(db, client):
++    copia(db, attrezzatura(db), (date(2026, 1, 1), g(10)), (g(10), None))
++
++    assert unica_riga(client) == (0, 0, 24, 0.0)
++
++
++def test_giorni_di_prestito_fuori_dai_periodi_contano_in_servizio(db, client):
++    oggetto = copia(db, attrezzatura(db), (DAL, g(4)))
++    prestito(db, oggetto, g(3), g(6))
++
++    assert unica_riga(client) == (1, 4, 6, 66.7)
++
++
++def test_somma_sulle_copie(db, client):
++    cosa = attrezzatura(db)
++    for _ in range(2):
++        prestito(db, copia(db, cosa), g(1), g(6))
++
++    assert unica_riga(client) == (2, 12, 48, 25.0)
++
++
++def test_arrotondamento_a_mezzo_per_eccesso(db, client):
++    # 1 giorno su 16 = 6,25%: `round()` darebbe 6.2.
++    prestito(db, copia(db, attrezzatura(db)), g(1), g(1))
++
++    assert unica_riga(client, DAL, g(16)) == (1, 1, 16, 6.3)
++
++
++def test_ordine_per_tasso_non_arrotondato_poi_codice(db, client):
++    # 667/2000 = 33,35% e 1001/3000 = 33,3666...%: entrambi 33.4.
++    inizio = date(2018, 1, 1)
++    for codice, prestati, serviti in (("A", 667, 2000), ("Z", 1001, 3000)):
++        fine = inizio + timedelta(days=serviti - 1)
++        oggetto = copia(db, attrezzatura(db, codice), (inizio, fine))
++        prestito(db, oggetto, inizio, inizio + timedelta(days=prestati - 1))
++    # A pari tasso decide il codice, senza distinzione tra maiuscole e minuscole.
++    for codice in ("c", "B"):
++        copia(db, attrezzatura(db, codice))
++
++    righe = report(client, inizio, OGGI)["righe"]
++
++    assert [(r["codice"], r["tasso_utilizzo"]) for r in righe] == [
++        ("Z", 33.4),
++        ("A", 33.4),
++        ("B", 0.0),
++        ("c", 0.0),
++    ]
++
++
++def test_esclusione_con_servizio_zero(db, client):
++    attrezzatura(db)  # senza copie
++    copia(db, attrezzatura(db), (date(2026, 1, 1), date(2026, 11, 30)))  # ritirata
++    copia(db, attrezzatura(db), (g(21), None))  # entrata dopo `al`
++
++    assert report(client, DAL, g(20))["righe"] == []
++
++
++@pytest.mark.parametrize(
++    "dal, al",
++    [
++        (g(10), g(9)),  # dal > al
++        (DAL, g(25)),  # al futura
++        (g(25), g(26)),
++    ],
++)
++def test_intervallo_non_valido(client, dal, al):
++    risposta = client.get(URL, params={"dal": str(dal), "al": str(al)})
++
++    assert risposta.status_code == 422
++    assert risposta.json()["error"]["code"] == "INTERVALLO_NON_VALIDO"
++
++
++@pytest.mark.parametrize(
++    "parametri",
++    [
++        {},
++        {"dal": "2026-12-01"},
++        {"dal": "0", "al": "2026-12-24"},
++        {"dal": "2026-12-01T00:00:00", "al": "2026-12-24"},
++        {"dal": "2026-02-30", "al": "2026-12-24"},
++        {"dal": "2026-12-01", "al": "2026-12-24", "altro": "1"},
++    ],
++)
++def test_query_non_valida(client, parametri):
++    risposta = client.get(URL, params=parametri)
++
++    assert risposta.status_code == 422
++    assert risposta.json()["error"]["code"] == "VALIDAZIONE"
++
++
++def test_numero_di_query_indipendente_dai_dati(app, db, client):
++    def conta():
++        eseguite = []
++
++        def registra(_conn, _cursor, statement, *_):
++            eseguite.append(statement)
++
++        event.listen(app.state.engine, "before_cursor_execute", registra)
++        try:
++            report(client)
++        finally:
++            event.remove(app.state.engine, "before_cursor_execute", registra)
++        return len(eseguite)
++
++    prestito(db, copia(db, attrezzatura(db)), g(1), g(2))
++    prima = conta()
++    for _ in range(5):
++        prestito(db, copia(db, attrezzatura(db)), g(1), g(2))
++
++    assert conta() == prima

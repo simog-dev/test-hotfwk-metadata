@@ -1,0 +1,1119 @@
+diff --git a/README.md b/README.md
+index a305333..271c8b3 100644
+--- a/README.md
++++ b/README.md
+@@ -101,9 +101,12 @@ Richiede Python 3.12.
+ ```sh
+ python3.12 -m venv .venv && . .venv/bin/activate
+ pip install -e ".[test]"
++playwright install chromium   # una sola volta, per i test di interfaccia
+ pytest
+ ```
+ 
++Se mancano librerie di sistema per Chromium: `playwright install --with-deps chromium`.
++
+ I test marcati `docker` costruiscono l'immagine e avviano dei container: sono saltati se
+ `docker compose` non è disponibile (`pytest -m "not docker"` li esclude).
+ 
+@@ -118,3 +121,13 @@ Ogni rotta richiede la sessione senza bisogno di dichiararlo (`app/protezione.py
+ sono pubblici solo `POST /api/auth/login`, `/login` e i file in `app/static/login/`.
+ Nei test, la fixture `client_autenticato` (o `autentica(client)`) in `tests/conftest.py`
+ fornisce un client già autenticato.
++
++## Interfaccia
++
++HTML, CSS e JS senza framework in `app/static/`: `login/` è pubblica, il resto è
++protetto. Le pagine sono in `pagine/` e includono `js/layout.js`; componenti condivisi
++in `js/` (`api.js`, `tabella.js`, `form.js`, `conferma.js`, `invio.js`). I dati si
++inseriscono solo come testo: niente `innerHTML` e simili (lo verifica un test).
++
++I test di interfaccia usano la fixture `server` di `tests/conftest.py`, che avvia
++l'app su database temporaneo con `FakeClock`.
+diff --git a/app/main.py b/app/main.py
+index 1eb9d52..1e6bc86 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -1,6 +1,7 @@
+ """Factory dell'applicazione: `uvicorn --factory app.main:create_app`."""
+ 
+ import os
++from collections.abc import Callable
+ from contextlib import asynccontextmanager
+ from datetime import timedelta
+ from pathlib import Path
+@@ -29,6 +30,17 @@ from app.services.riserve import allinea
+ _STATIC = Path(__file__).parent / "static"
+ # Unici file accessibili senza sessione, oltre alla pagina `/login`.
+ _STATIC_LOGIN = _STATIC / "login"
++# Pagine protette (specifica §1.4): percorso e file in `static/pagine/`.
++_PAGINE = {
++    "/": "disponibilita.html",
++    "/attrezzature": "attrezzature.html",
++    "/importa": "importa.html",
++    "/persone": "persone.html",
++    "/prestiti": "prestiti.html",
++    "/scaduti": "scaduti.html",
++    "/riserve": "riserve.html",
++    "/report": "report.html",
++}
+ 
+ 
+ def create_app(settings: Settings | None = None, clock: Clock | None = None) -> FastAPI:
+@@ -75,9 +87,18 @@ def create_app(settings: Settings | None = None, clock: Clock | None = None) ->
+     app.include_router(prenotazioni.router)
+     app.include_router(report.router)
+     app.add_api_route("/login", _pagina_login, methods=["GET", "HEAD"])
++    for percorso, file in _PAGINE.items():
++        app.add_api_route(percorso, _pagina(file), methods=["GET", "HEAD"])
+     app.mount("/static", StaticFiles(directory=_STATIC), name="static")
+     return app
+ 
+ 
+ def _pagina_login() -> FileResponse:
+     return FileResponse(_STATIC_LOGIN / "index.html")
++
++
++def _pagina(file: str) -> Callable[[], FileResponse]:
++    def pagina() -> FileResponse:
++        return FileResponse(_STATIC / "pagine" / file)
++
++    return pagina
+diff --git a/app/static/comune.css b/app/static/comune.css
+new file mode 100644
+index 0000000..10db231
+--- /dev/null
++++ b/app/static/comune.css
+@@ -0,0 +1,14 @@
++/* Layout e componenti delle pagine protette (uso desktop). */
++body { min-width: 60rem; }
++.intestazione { display: flex; align-items: center; gap: 2rem; padding: 0.75rem 1.5rem; border-bottom: 1px solid #ccd3da; background: #f4f6f8; }
++.intestazione nav { display: flex; gap: 1.25rem; flex: 1; }
++.intestazione a { color: inherit; text-decoration: none; }
++.intestazione a[aria-current="page"] { font-weight: 700; text-decoration: underline; }
++.intestazione [role="alert"] { margin: 0; }
++table { width: 100%; border-collapse: collapse; }
++th, td { padding: 0.4rem 0.6rem; border-bottom: 1px solid #ccd3da; text-align: left; vertical-align: top; }
++.paginazione { display: flex; align-items: center; gap: 1rem; margin-top: 0.75rem; }
++form .campo { display: block; margin-bottom: 0.75rem; }
++form .campo input, form .campo select, form .campo textarea { display: block; min-width: 20rem; }
++dialog { min-width: 24rem; border: 1px solid #ccd3da; border-radius: 0.4rem; }
++dialog .azioni { display: flex; justify-content: flex-end; gap: 0.75rem; }
+diff --git a/app/static/js/api.js b/app/static/js/api.js
+new file mode 100644
+index 0000000..a064bbd
+--- /dev/null
++++ b/app/static/js/api.js
+@@ -0,0 +1,78 @@
++// Client delle API: token CSRF, ritorno al login su 401 e formato degli errori (§2.1).
++
++export class ErroreApi extends Error {
++  constructor(status, errore) {
++    super(errore.message);
++    this.status = status;
++    this.code = errore.code;
++    this.details = errore.details ?? [];
++  }
++}
++
++let sessioneInCorso = null;
++
++/** Sessione corrente: `{username, csrf_token, oggi}`, letta una volta per pagina. */
++export function sessione() {
++  sessioneInCorso ??= invia("GET", "/api/auth/session").catch((errore) => {
++    sessioneInCorso = null;
++    throw errore;
++  });
++  return sessioneInCorso;
++}
++
++/** La data corrente secondo il server (`AAAA-MM-GG`). */
++export async function oggi() {
++  return (await sessione()).oggi;
++}
++
++/**
++ * Esegue una chiamata e restituisce il corpo JSON (`null` se vuoto).
++ * `corpo` è un oggetto da inviare come JSON oppure un `FormData`.
++ */
++export async function richiesta(metodo, url, corpo) {
++  const intestazioni = {};
++  if (metodo !== "GET") {
++    intestazioni["X-CSRF-Token"] = (await sessione()).csrf_token;
++  }
++  return invia(metodo, url, corpo, intestazioni);
++}
++
++async function invia(metodo, url, corpo, intestazioni = {}) {
++  // Senza `no-store`, tornando indietro il browser riusa le risposte salvate: dati
++  // superati, visibili anche dopo il logout.
++  const opzioni = { method: metodo, headers: intestazioni, cache: "no-store" };
++  if (corpo instanceof FormData) {
++    opzioni.body = corpo;
++  } else if (corpo !== undefined) {
++    intestazioni["Content-Type"] = "application/json";
++    opzioni.body = JSON.stringify(corpo);
++  }
++
++  let risposta;
++  try {
++    risposta = await fetch(url, opzioni);
++  } catch {
++    throw new ErroreApi(0, { message: "Server non raggiungibile. Riprovare." });
++  }
++  if (risposta.status === 401) {
++    location.assign("/login");
++    // La pagina sta per essere lasciata: chi ha chiamato non deve proseguire.
++    return new Promise(() => {});
++  }
++  if (risposta.status === 204) {
++    return null;
++  }
++  let dati;
++  try {
++    dati = await risposta.json();
++  } catch {
++    dati = null;
++  }
++  if (!risposta.ok || dati === null) {
++    throw new ErroreApi(
++      risposta.status,
++      dati?.error ?? { message: "Si è verificato un errore. Riprovare." },
++    );
++  }
++  return dati;
++}
+diff --git a/app/static/js/conferma.js b/app/static/js/conferma.js
+new file mode 100644
+index 0000000..36e2cb9
+--- /dev/null
++++ b/app/static/js/conferma.js
+@@ -0,0 +1,30 @@
++// Richiesta di conferma prima di un'operazione.
++
++import { elemento } from "./dom.js";
++
++/** Mostra `messaggio` in una finestra modale; risolve `true` solo se confermato. */
++export function conferma(messaggio, etichettaConferma = "Conferma") {
++  const dialogo = elemento(
++    "dialog",
++    {},
++    elemento(
++      "form",
++      { method: "dialog" },
++      elemento("p", {}, messaggio),
++      elemento(
++        "div",
++        { class: "azioni" },
++        elemento("button", { value: "annulla", autofocus: true }, "Annulla"),
++        elemento("button", { value: "conferma" }, etichettaConferma),
++      ),
++    ),
++  );
++  document.body.append(dialogo);
++  dialogo.showModal();
++  return new Promise((risolvi) => {
++    dialogo.addEventListener("close", () => {
++      dialogo.remove();
++      risolvi(dialogo.returnValue === "conferma");
++    });
++  });
++}
+diff --git a/app/static/js/dom.js b/app/static/js/dom.js
+new file mode 100644
+index 0000000..63d0219
+--- /dev/null
++++ b/app/static/js/dom.js
+@@ -0,0 +1,13 @@
++// Creazione di elementi: i dati entrano nella pagina solo come testo.
++
++export function elemento(tag, attributi = {}, ...figli) {
++  const nodo = document.createElement(tag);
++  for (const [nome, valore] of Object.entries(attributi)) {
++    if (valore !== null && valore !== undefined && valore !== false) {
++      nodo.setAttribute(nome, valore === true ? "" : valore);
++    }
++  }
++  // `append` tratta le stringhe come testo, mai come HTML.
++  nodo.append(...figli.filter((figlio) => figlio !== null && figlio !== undefined));
++  return nodo;
++}
+diff --git a/app/static/js/errori.js b/app/static/js/errori.js
+new file mode 100644
+index 0000000..e4f5a09
+--- /dev/null
++++ b/app/static/js/errori.js
+@@ -0,0 +1,42 @@
++// Visualizzazione di `message` e `details` di un errore.
++
++import { elemento } from "./dom.js";
++
++const MOTIVI = {
++  DISATTIVATA: "Persona disattivata",
++  LIMITE_RAGGIUNTO: "Limite di prestiti raggiunto",
++  PRESTITO_SCADUTO: "Ha un prestito scaduto",
++  BLOCCATA: "Persona bloccata",
++  IN_PRESTITO: "Copia in prestito",
++  FUORI_SERVIZIO: "Copia fuori servizio",
++  RISERVATA_AD_ALTRI: "Copia riservata a un'altra persona",
++  HA_COPIE: "Ha delle copie",
++  HA_PRESTITI: "Ha dei prestiti",
++  HA_PRENOTAZIONI: "Ha delle prenotazioni",
++};
++
++export function formattaData(iso) {
++  return iso.split("-").reverse().join("/");
++}
++
++function testoDettaglio({ riga, campo, motivo, fino_al }) {
++  const posizione = [riga === undefined ? null : `Riga ${riga}`, campo].filter(Boolean).join(", ");
++  let testo = MOTIVI[motivo] ?? motivo;
++  if (fino_al) {
++    testo += ` fino al ${formattaData(fino_al)}`;
++  }
++  return posizione ? `${posizione}: ${testo}` : testo;
++}
++
++/** Sostituisce il contenuto di `contenitore` con l'errore; `null` lo svuota. */
++export function mostraErrore(contenitore, errore) {
++  contenitore.replaceChildren();
++  if (!errore) {
++    return;
++  }
++  contenitore.append(elemento("p", {}, errore.message));
++  if (errore.details?.length) {
++    const voci = errore.details.map((voce) => elemento("li", {}, testoDettaglio(voce)));
++    contenitore.append(elemento("ul", {}, ...voci));
++  }
++}
+diff --git a/app/static/js/form.js b/app/static/js/form.js
+new file mode 100644
+index 0000000..8673ab2
+--- /dev/null
++++ b/app/static/js/form.js
+@@ -0,0 +1,34 @@
++// Form di inserimento e modifica.
++
++import { elemento } from "./dom.js";
++import { invia } from "./invio.js";
++
++/**
++ * Crea un form. `campi`: `[{nome, etichetta, tipo = "text", ...attributi HTML}]`.
++ * `suInvio(valori)` esegue la chiamata; `ricarica` aggiorna i dati (vedi `invia`).
++ * Con `azzera`, dopo un successo il form torna ai valori iniziali: va disattivato
++ * nelle modifiche, altrimenti ricomparirebbero i valori precedenti.
++ */
++export function creaForm({ campi, etichettaInvio = "Salva", azzera = true, suInvio, ricarica }) {
++  const righe = campi.map(({ nome, etichetta, tipo = "text", ...attributi }) => {
++    const controllo =
++      tipo === "textarea"
++        ? // `textarea` non ha l'attributo `value`: il valore iniziale è il suo testo.
++          elemento("textarea", { name: nome, ...attributi, value: null }, attributi.value)
++        : elemento("input", { name: nome, type: tipo, ...attributi });
++    return elemento("label", { class: "campo" }, etichetta, controllo);
++  });
++  const pulsante = elemento("button", { type: "submit" }, etichettaInvio);
++  const avviso = elemento("div", { role: "alert" });
++  const form = elemento("form", {}, ...righe, pulsante, avviso);
++
++  form.addEventListener("submit", async (evento) => {
++    evento.preventDefault();
++    const valori = Object.fromEntries(new FormData(form));
++    const riuscita = await invia({ pulsante, avviso, azione: () => suInvio(valori), ricarica });
++    if (riuscita && azzera) {
++      form.reset();
++    }
++  });
++  return form;
++}
+diff --git a/app/static/js/invio.js b/app/static/js/invio.js
+new file mode 100644
+index 0000000..061ff2c
+--- /dev/null
++++ b/app/static/js/invio.js
+@@ -0,0 +1,36 @@
++// Invio di una modifica (BR-51).
++
++import { mostraErrore } from "./errori.js";
++
++/**
++ * Esegue `azione` tenendo `pulsante` disabilitato e mostra in `avviso` l'eventuale
++ * errore. Dopo un 409 i dati sono cambiati: richiama `ricarica`, come dopo un successo.
++ * Restituisce `true` se l'azione è riuscita.
++ */
++export async function invia({ pulsante, avviso, azione, ricarica }) {
++  if (pulsante.disabled) {
++    return false;
++  }
++  pulsante.disabled = true;
++  mostraErrore(avviso, null);
++  let riuscita = false;
++  try {
++    let daRicaricare = false;
++    try {
++      await azione();
++      riuscita = daRicaricare = true;
++    } catch (errore) {
++      mostraErrore(avviso, errore);
++      daRicaricare = errore.status === 409;
++    }
++    // Il pulsante resta disabilitato finché i dati non sono aggiornati.
++    if (daRicaricare) {
++      await ricarica?.();
++    }
++  } catch (errore) {
++    mostraErrore(avviso, errore);
++  } finally {
++    pulsante.disabled = false;
++  }
++  return riuscita;
++}
+diff --git a/app/static/js/layout.js b/app/static/js/layout.js
+new file mode 100644
+index 0000000..146f95c
+--- /dev/null
++++ b/app/static/js/layout.js
+@@ -0,0 +1,55 @@
++// Layout delle pagine protette: navigazione (§1.4) e logout.
++// Ogni pagina lo include con `<script type="module" src="/static/js/layout.js">`.
++
++import { richiesta, sessione } from "./api.js";
++import { elemento } from "./dom.js";
++import { mostraErrore } from "./errori.js";
++import { invia } from "./invio.js";
++
++const PAGINE = [
++  ["/", "Disponibilità"],
++  ["/attrezzature", "Attrezzature"],
++  ["/importa", "Importazione"],
++  ["/persone", "Persone"],
++  ["/prestiti", "Prestiti"],
++  ["/scaduti", "Scaduti"],
++  ["/riserve", "Riserve"],
++  ["/report", "Report"],
++];
++
++function corrente(percorso) {
++  const qui = location.pathname;
++  return qui === percorso || (percorso !== "/" && qui.startsWith(`${percorso}/`));
++}
++
++const voci = PAGINE.map(([percorso, titolo]) =>
++  elemento("a", { href: percorso, "aria-current": corrente(percorso) && "page" }, titolo),
++);
++const esci = elemento("button", { type: "button" }, "Esci");
++const avviso = elemento("div", { role: "alert" });
++
++esci.addEventListener("click", () =>
++  invia({
++    pulsante: esci,
++    avviso,
++    azione: async () => {
++      await richiesta("POST", "/api/auth/logout");
++      location.assign("/login");
++    },
++  }),
++);
++
++document.body.prepend(
++  elemento("header", { class: "intestazione" }, elemento("nav", {}, ...voci), avviso, esci),
++);
++
++// Sessione e token CSRF si leggono al caricamento (§2.2).
++sessione().catch((errore) => mostraErrore(avviso, errore));
++
++// Tornando indietro il browser può ripristinare la pagina dalla memoria, con dati superati
++// o visibili anche dopo il logout: si ricarica, e senza sessione si torna al login.
++window.addEventListener("pageshow", (evento) => {
++  if (evento.persisted) {
++    location.reload();
++  }
++});
+diff --git a/app/static/js/tabella.js b/app/static/js/tabella.js
+new file mode 100644
+index 0000000..ce5bc73
+--- /dev/null
++++ b/app/static/js/tabella.js
+@@ -0,0 +1,81 @@
++// Tabella di un elenco paginato (§2.1).
++
++import { richiesta } from "./api.js";
++import { elemento } from "./dom.js";
++import { mostraErrore } from "./errori.js";
++
++/**
++ * Inserisce in `contenitore` la tabella dell'elenco `url`, che può avere già dei filtri.
++ * `colonne`: `[{titolo, valore(riga)}]`, dove `valore` restituisce testo o un nodo.
++ * Restituisce `ricarica()` (stessa pagina) e `vai(url)` (nuovi filtri, da pagina 1).
++ */
++export function tabellaPaginata(contenitore, { url, colonne, pageSize = 50 }) {
++  let indirizzo = url;
++  let pagina = 1;
++  let ultima = 0;
++
++  const corpo = elemento("tbody");
++  const avviso = elemento("div", { role: "alert" });
++  const stato = elemento("span");
++  const precedente = elemento("button", { type: "button", disabled: true }, "Precedente");
++  const successiva = elemento("button", { type: "button", disabled: true }, "Successiva");
++  const intestazioni = colonne.map(({ titolo }) => elemento("th", { scope: "col" }, titolo));
++  contenitore.replaceChildren(
++    avviso,
++    elemento("table", {}, elemento("thead", {}, elemento("tr", {}, ...intestazioni)), corpo),
++    elemento("div", { class: "paginazione" }, precedente, stato, successiva),
++  );
++
++  // `pagina` cambia solo a caricamento riuscito: un doppio clic o un errore non la sfasano.
++  async function carica(nuovaPagina) {
++    // Con risposte fuori ordine vale solo l'ultima richiesta.
++    const corrente = ++ultima;
++    const destinazione = new URL(indirizzo, location.origin);
++    destinazione.searchParams.set("page", nuovaPagina);
++    destinazione.searchParams.set("page_size", pageSize);
++    let dati;
++    try {
++      dati = await richiesta("GET", destinazione);
++    } catch (errore) {
++      if (corrente === ultima) {
++        mostraErrore(avviso, errore);
++      }
++      return;
++    }
++    if (corrente !== ultima) {
++      return;
++    }
++    const pagine = Math.max(1, Math.ceil(dati.total / dati.page_size));
++    if (nuovaPagina > pagine) {
++      // Le righe sono diminuite: si torna all'ultima pagina esistente.
++      await carica(pagine);
++      return;
++    }
++    pagina = nuovaPagina;
++    mostraErrore(avviso, null);
++    const righe = dati.items.map((riga) =>
++      elemento("tr", {}, ...colonne.map(({ valore }) => elemento("td", {}, valore(riga)))),
++    );
++    if (!righe.length) {
++      righe.push(elemento("tr", {}, elemento("td", { colspan: colonne.length }, "Nessun risultato.")));
++    }
++    corpo.replaceChildren(...righe);
++    stato.textContent = `Pagina ${pagina} di ${pagine} (${dati.total} in totale)`;
++    precedente.disabled = pagina <= 1;
++    successiva.disabled = pagina >= pagine;
++  }
++
++  const ricarica = () => carica(pagina);
++  precedente.addEventListener("click", () => carica(pagina - 1));
++  successiva.addEventListener("click", () => carica(pagina + 1));
++  ricarica();
++
++  return {
++    ricarica,
++    vai(nuovoUrl) {
++      indirizzo = nuovoUrl;
++      pagina = 1;
++      return ricarica();
++    },
++  };
++}
+diff --git a/app/static/login/base.css b/app/static/login/base.css
+new file mode 100644
+index 0000000..7ca6c38
+--- /dev/null
++++ b/app/static/login/base.css
+@@ -0,0 +1,10 @@
++/* Stili comuni. Sta in `login/` perché serve anche alla pagina pubblica. */
++*, *::before, *::after { box-sizing: border-box; }
++body { margin: 0; font-family: system-ui, sans-serif; line-height: 1.4; color: #1d232a; background: #fff; }
++main { max-width: 75rem; margin: 0 auto; padding: 1.5rem; }
++input, select, textarea, button { font: inherit; padding: 0.35rem 0.6rem; }
++button { cursor: pointer; }
++button:disabled { cursor: progress; }
++label { display: inline-block; }
++[role="alert"] { color: #a4161a; }
++[role="alert"]:empty { display: none; }
+diff --git a/app/static/login/index.html b/app/static/login/index.html
+index fdfdcba..552eb8f 100644
+--- a/app/static/login/index.html
++++ b/app/static/login/index.html
+@@ -4,6 +4,8 @@
+   <meta charset="utf-8">
+   <meta name="viewport" content="width=device-width, initial-scale=1">
+   <title>Accesso — Prestito attrezzature</title>
++  <link rel="stylesheet" href="/static/login/base.css">
++  <link rel="stylesheet" href="/static/login/login.css">
+   <script src="/static/login/login.js" defer></script>
+ </head>
+ <body>
+diff --git a/app/static/login/login.css b/app/static/login/login.css
+new file mode 100644
+index 0000000..523151f
+--- /dev/null
++++ b/app/static/login/login.css
+@@ -0,0 +1,3 @@
++main { max-width: 22rem; }
++label { display: block; }
++input { display: block; width: 100%; }
+diff --git a/app/static/login/login.js b/app/static/login/login.js
+index 210e226..209bc3a 100644
+--- a/app/static/login/login.js
++++ b/app/static/login/login.js
+@@ -25,3 +25,8 @@ modulo.addEventListener("submit", async (evento) => {
+   }
+   pulsante.disabled = false;
+ });
++
++// Pagina ripristinata dalla memoria tornando indietro dopo un accesso riuscito.
++window.addEventListener("pageshow", () => {
++  modulo.querySelector("button").disabled = false;
++});
+diff --git a/app/static/pagine/attrezzature.html b/app/static/pagine/attrezzature.html
+new file mode 100644
+index 0000000..be1df05
+--- /dev/null
++++ b/app/static/pagine/attrezzature.html
+@@ -0,0 +1,16 @@
++<!doctype html>
++<html lang="it">
++<head>
++  <meta charset="utf-8">
++  <meta name="viewport" content="width=device-width, initial-scale=1">
++  <title>Attrezzature — Prestito attrezzature</title>
++  <link rel="stylesheet" href="/static/login/base.css">
++  <link rel="stylesheet" href="/static/comune.css">
++  <script type="module" src="/static/js/layout.js"></script>
++</head>
++<body>
++  <main>
++    <h1>Attrezzature</h1>
++  </main>
++</body>
++</html>
+diff --git a/app/static/pagine/disponibilita.html b/app/static/pagine/disponibilita.html
+new file mode 100644
+index 0000000..abc895a
+--- /dev/null
++++ b/app/static/pagine/disponibilita.html
+@@ -0,0 +1,16 @@
++<!doctype html>
++<html lang="it">
++<head>
++  <meta charset="utf-8">
++  <meta name="viewport" content="width=device-width, initial-scale=1">
++  <title>Disponibilità — Prestito attrezzature</title>
++  <link rel="stylesheet" href="/static/login/base.css">
++  <link rel="stylesheet" href="/static/comune.css">
++  <script type="module" src="/static/js/layout.js"></script>
++</head>
++<body>
++  <main>
++    <h1>Disponibilità</h1>
++  </main>
++</body>
++</html>
+diff --git a/app/static/pagine/importa.html b/app/static/pagine/importa.html
+new file mode 100644
+index 0000000..3b9b255
+--- /dev/null
++++ b/app/static/pagine/importa.html
+@@ -0,0 +1,16 @@
++<!doctype html>
++<html lang="it">
++<head>
++  <meta charset="utf-8">
++  <meta name="viewport" content="width=device-width, initial-scale=1">
++  <title>Importazione — Prestito attrezzature</title>
++  <link rel="stylesheet" href="/static/login/base.css">
++  <link rel="stylesheet" href="/static/comune.css">
++  <script type="module" src="/static/js/layout.js"></script>
++</head>
++<body>
++  <main>
++    <h1>Importazione</h1>
++  </main>
++</body>
++</html>
+diff --git a/app/static/pagine/persone.html b/app/static/pagine/persone.html
+new file mode 100644
+index 0000000..14c6c7f
+--- /dev/null
++++ b/app/static/pagine/persone.html
+@@ -0,0 +1,16 @@
++<!doctype html>
++<html lang="it">
++<head>
++  <meta charset="utf-8">
++  <meta name="viewport" content="width=device-width, initial-scale=1">
++  <title>Persone — Prestito attrezzature</title>
++  <link rel="stylesheet" href="/static/login/base.css">
++  <link rel="stylesheet" href="/static/comune.css">
++  <script type="module" src="/static/js/layout.js"></script>
++</head>
++<body>
++  <main>
++    <h1>Persone</h1>
++  </main>
++</body>
++</html>
+diff --git a/app/static/pagine/prestiti.html b/app/static/pagine/prestiti.html
+new file mode 100644
+index 0000000..9992bbf
+--- /dev/null
++++ b/app/static/pagine/prestiti.html
+@@ -0,0 +1,16 @@
++<!doctype html>
++<html lang="it">
++<head>
++  <meta charset="utf-8">
++  <meta name="viewport" content="width=device-width, initial-scale=1">
++  <title>Prestiti — Prestito attrezzature</title>
++  <link rel="stylesheet" href="/static/login/base.css">
++  <link rel="stylesheet" href="/static/comune.css">
++  <script type="module" src="/static/js/layout.js"></script>
++</head>
++<body>
++  <main>
++    <h1>Prestiti</h1>
++  </main>
++</body>
++</html>
+diff --git a/app/static/pagine/report.html b/app/static/pagine/report.html
+new file mode 100644
+index 0000000..81a5a9a
+--- /dev/null
++++ b/app/static/pagine/report.html
+@@ -0,0 +1,16 @@
++<!doctype html>
++<html lang="it">
++<head>
++  <meta charset="utf-8">
++  <meta name="viewport" content="width=device-width, initial-scale=1">
++  <title>Report di utilizzo — Prestito attrezzature</title>
++  <link rel="stylesheet" href="/static/login/base.css">
++  <link rel="stylesheet" href="/static/comune.css">
++  <script type="module" src="/static/js/layout.js"></script>
++</head>
++<body>
++  <main>
++    <h1>Report di utilizzo</h1>
++  </main>
++</body>
++</html>
+diff --git a/app/static/pagine/riserve.html b/app/static/pagine/riserve.html
+new file mode 100644
+index 0000000..abb011f
+--- /dev/null
++++ b/app/static/pagine/riserve.html
+@@ -0,0 +1,16 @@
++<!doctype html>
++<html lang="it">
++<head>
++  <meta charset="utf-8">
++  <meta name="viewport" content="width=device-width, initial-scale=1">
++  <title>Riserve in corso — Prestito attrezzature</title>
++  <link rel="stylesheet" href="/static/login/base.css">
++  <link rel="stylesheet" href="/static/comune.css">
++  <script type="module" src="/static/js/layout.js"></script>
++</head>
++<body>
++  <main>
++    <h1>Riserve in corso</h1>
++  </main>
++</body>
++</html>
+diff --git a/app/static/pagine/scaduti.html b/app/static/pagine/scaduti.html
+new file mode 100644
+index 0000000..d42d456
+--- /dev/null
++++ b/app/static/pagine/scaduti.html
+@@ -0,0 +1,16 @@
++<!doctype html>
++<html lang="it">
++<head>
++  <meta charset="utf-8">
++  <meta name="viewport" content="width=device-width, initial-scale=1">
++  <title>Prestiti scaduti — Prestito attrezzature</title>
++  <link rel="stylesheet" href="/static/login/base.css">
++  <link rel="stylesheet" href="/static/comune.css">
++  <script type="module" src="/static/js/layout.js"></script>
++</head>
++<body>
++  <main>
++    <h1>Prestiti scaduti</h1>
++  </main>
++</body>
++</html>
+diff --git a/pyproject.toml b/pyproject.toml
+index 557de8c..5ac60da 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -20,6 +20,8 @@ dependencies = [
+ test = [
+     "httpx==0.29.0",
+     "pytest==9.2.0",
++    "pytest-playwright==0.10.0",
++    "playwright==1.66.1",
+ ]
+ 
+ [tool.setuptools.packages.find]
+diff --git a/tests/conftest.py b/tests/conftest.py
+index 717486d..a60ce45 100644
+--- a/tests/conftest.py
++++ b/tests/conftest.py
+@@ -1,6 +1,10 @@
++import socket
++import threading
++import time
+ from datetime import UTC, datetime
+ 
+ import pytest
++import uvicorn
+ from fastapi.testclient import TestClient
+ 
+ from app.clock import FakeClock
+@@ -58,3 +62,25 @@ def client_autenticato(app):
+     """Client già autenticato sull'app della fixture `app`, ridefinibile nei test."""
+     with TestClient(app) as client:
+         yield autentica(client)
++
++
++@pytest.fixture
++def server(app):
++    """URL dell'app avviata su una porta libera, per i test di interfaccia."""
++    # La porta è scelta dal sistema e il socket resta nostro: nessuna collisione.
++    presa = socket.socket()
++    presa.bind(("127.0.0.1", 0))
++    # Senza `log_config` uvicorn non modifica i logger globali, usati anche da altri test.
++    uvicorn_server = uvicorn.Server(uvicorn.Config(app, log_config=None))
++    thread = threading.Thread(
++        target=uvicorn_server.run, kwargs={"sockets": [presa]}, daemon=True
++    )
++    thread.start()
++    scadenza = time.monotonic() + 10
++    while not uvicorn_server.started:
++        assert thread.is_alive() and time.monotonic() < scadenza, "Server non avviato"
++        time.sleep(0.01)
++    yield f"http://127.0.0.1:{presa.getsockname()[1]}"
++    uvicorn_server.should_exit = True
++    thread.join(timeout=10)
++    presa.close()
+diff --git a/tests/test_task_018.py b/tests/test_task_018.py
+new file mode 100644
+index 0000000..e7852a7
+--- /dev/null
++++ b/tests/test_task_018.py
+@@ -0,0 +1,315 @@
++"""Test di accettazione del task-018: interfaccia di base."""
++
++import re
++from datetime import timedelta
++from pathlib import Path
++
++import pytest
++from fastapi.responses import HTMLResponse, Response
++from playwright.sync_api import Page, expect
++
++STATIC = Path(__file__).parents[1] / "app" / "static"
++
++# Il "cognome" passa la validazione dell'API: se interpretato come HTML eseguirebbe.
++OSTILE = '<img src="x" onerror="window.violato=true"><script>window.violato=true</script>'
++
++# Pagina di prova: esiste solo nei test e usa i componenti condivisi sull'API persone.
++PAGINA_PROVA = """<!doctype html>
++<html lang="it">
++<head>
++  <meta charset="utf-8">
++  <title>Prova</title>
++  <script type="module" src="/static/js/layout.js"></script>
++  <script type="module" src="/prova.js"></script>
++</head>
++<body><main><div id="form"></div><div id="elenco"></div></main></body>
++</html>"""
++
++SCRIPT_PROVA = """
++import { richiesta } from "/static/js/api.js";
++import { creaForm } from "/static/js/form.js";
++import { tabellaPaginata } from "/static/js/tabella.js";
++
++const tabella = tabellaPaginata(document.getElementById("elenco"), {
++  url: "/api/persone",
++  pageSize: 2,
++  colonne: [
++    { titolo: "Cognome", valore: (persona) => persona.cognome },
++    { titolo: "Email", valore: (persona) => persona.email },
++  ],
++});
++document.getElementById("form").append(
++  creaForm({
++    campi: [{ nome: "cognome", etichetta: "Cognome" }, { nome: "email", etichetta: "Email" }],
++    suInvio: (valori) => richiesta("POST", "/api/persone", { nome: "Anna", ...valori }),
++    ricarica: tabella.ricarica,
++  }),
++);
++"""
++
++
++@pytest.fixture
++def pagina_prova(app):
++    """Aggiunge la pagina di prova all'app, protetta come le altre."""
++    app.add_api_route("/prova", lambda: HTMLResponse(PAGINA_PROVA))
++    app.add_api_route(
++        "/prova.js", lambda: Response(SCRIPT_PROVA, media_type="text/javascript")
++    )
++
++
++def accedi(page: Page, server: str, password: str = "una-password-lunga") -> None:
++    page.goto(f"{server}/login")
++    page.get_by_label("Username").fill("admin")
++    page.get_by_label("Password").fill(password)
++    page.get_by_role("button", name="Entra").click()
++
++
++def entra(page: Page, server: str) -> None:
++    accedi(page, server)
++    expect(page).to_have_url(f"{server}/")
++
++
++def crea_persona(page: Page, server: str, cognome: str, email: str) -> None:
++    """Crea una persona con la sessione del browser, senza passare dalla pagina."""
++    sessione = page.request.get(f"{server}/api/auth/session").json()
++    risposta = page.request.post(
++        f"{server}/api/persone",
++        headers={"X-CSRF-Token": sessione["csrf_token"]},
++        data={"nome": "Anna", "cognome": cognome, "email": email},
++    )
++    assert risposta.status == 201
++
++
++def test_login_corretto_porta_alla_home_e_logout_torna_al_login(page, server):
++    entra(page, server)
++    for nome in ("Disponibilità", "Attrezzature", "Importazione", "Persone",
++                 "Prestiti", "Scaduti", "Riserve", "Report"):
++        expect(page.get_by_role("navigation").get_by_role("link", name=nome)).to_be_visible()
++
++    page.get_by_role("button", name="Esci").click()
++
++    expect(page).to_have_url(f"{server}/login")
++    page.goto(f"{server}/")
++    expect(page).to_have_url(f"{server}/login")
++
++
++def test_dopo_il_logout_tornando_indietro_i_dati_non_sono_visibili(
++    page, server, pagina_prova
++):
++    entra(page, server)
++    crea_persona(page, server, "Verdi", "anna@example.org")
++    page.goto(f"{server}/prova")
++    expect(page.get_by_role("cell", name="Verdi", exact=True)).to_be_visible()
++    page.get_by_role("button", name="Esci").click()
++    expect(page).to_have_url(f"{server}/login")
++
++    # La pagina può arrivare dalla cache o dal server, che rimanda subito al login.
++    with page.expect_event("framenavigated"):
++        page.evaluate("history.back()")
++
++    expect(page).to_have_url(f"{server}/login")
++    expect(page.get_by_text("Verdi")).to_have_count(0)
++
++
++def test_pagine_ripristinate_dalla_memoria_del_browser(
++    browser_type, browser_type_launch_args, server, pagina_prova
++):
++    # Playwright disattiva la bfcache, attiva invece nei browser reali. Serve Chromium
++    # completo: `channel` evita la versione ridotta usata di norma senza finestra.
++    opzioni = {
++        **browser_type_launch_args,
++        "channel": "chromium",
++        "ignore_default_args": ["--disable-back-forward-cache"],
++    }
++    with browser_type.launch(**opzioni) as browser:
++        page = browser.new_page()
++        page.add_init_script(
++            "addEventListener('pageshow', (e) => e.persisted && console.log('bfcache'))"
++        )
++        entra(page, server)
++        with page.expect_console_message(lambda voce: voce.text == "bfcache"):
++            page.evaluate("history.back()")
++        expect(page).to_have_url(f"{server}/login")
++        expect(page.get_by_role("button", name="Entra")).to_be_enabled()
++
++        entra(page, server)
++        crea_persona(page, server, "Verdi", "anna@example.org")
++        page.goto(f"{server}/prova")
++        expect(page.get_by_role("cell", name="Verdi", exact=True)).to_be_visible()
++        page.get_by_role("button", name="Esci").click()
++        expect(page).to_have_url(f"{server}/login")
++        with page.expect_console_message(lambda voce: voce.text == "bfcache"):
++            page.evaluate("history.back()")
++        expect(page).to_have_url(f"{server}/login")
++        expect(page.get_by_text("Verdi")).to_have_count(0)
++
++
++def test_credenziali_errate_mostrano_il_messaggio(page, server):
++    accedi(page, server, password="sbagliata")
++
++    expect(page.get_by_role("alert")).to_have_text("Username o password non validi")
++    expect(page).to_have_url(f"{server}/login")
++    expect(page.get_by_role("button", name="Entra")).to_be_enabled()
++
++
++def test_troppi_tentativi_mostrano_il_messaggio(page, server):
++    accedi(page, server, password="sbagliata")
++    pulsante = page.get_by_role("button", name="Entra")
++    for _ in range(4):
++        expect(pulsante).to_be_enabled()
++        pulsante.click()
++    expect(pulsante).to_be_enabled()
++    pulsante.click()
++
++    expect(page.get_by_role("alert")).to_have_text(
++        "Troppi tentativi falliti. Riprovare più tardi."
++    )
++
++
++@pytest.mark.parametrize("azione", ["Esci", "Salva"])
++def test_con_sessione_scaduta_un_azione_riporta_al_login(
++    page, server, clock, pagina_prova, azione
++):
++    entra(page, server)
++    page.goto(f"{server}/prova")
++    expect(page.get_by_text("Nessun risultato.")).to_be_visible()
++    clock.avanza(timedelta(minutes=31))
++
++    page.get_by_role("button", name=azione).click()
++
++    expect(page).to_have_url(f"{server}/login")
++
++
++def test_un_valore_con_html_o_script_e_mostrato_come_testo(page, server, pagina_prova):
++    entra(page, server)
++    crea_persona(page, server, OSTILE, "ostile@example.org")
++
++    page.goto(f"{server}/prova")
++
++    expect(page.get_by_role("cell", name=OSTILE, exact=True)).to_have_text(OSTILE)
++    expect(page.locator("main img, main script")).to_have_count(0)
++    assert page.evaluate("window.violato") is None
++
++
++def test_pulsante_disabilitato_durante_l_invio_e_dati_ricaricati_dopo_409(
++    page, server, pagina_prova
++):
++    entra(page, server)
++    page.goto(f"{server}/prova")
++    expect(page.get_by_text("Nessun risultato.")).to_be_visible()
++    # Inserita dopo il caricamento: la tabella la mostra solo se ricarica i dati.
++    crea_persona(page, server, "Verdi", "anna@example.org")
++
++    trattenute = []
++
++    def trattieni(route):
++        if route.request.method == "POST":
++            trattenute.append(route)
++        else:
++            route.continue_()
++
++    page.route(re.compile(r"/api/persone$"), trattieni)
++    page.get_by_label("Cognome").fill("Neri")
++    page.get_by_label("Email").fill("anna@example.org")
++    pulsante = page.get_by_role("button", name="Salva")
++    with page.expect_request(lambda richiesta: richiesta.method == "POST"):
++        pulsante.click()
++
++    expect(pulsante).to_be_disabled()
++    expect(page.get_by_text("Nessun risultato.")).to_be_visible()
++    with page.expect_response(lambda risposta: risposta.request.method == "POST") as info:
++        trattenute[0].continue_()
++
++    assert info.value.status == 409
++    expect(page.get_by_role("cell", name="Verdi", exact=True)).to_be_visible()
++    expect(page.get_by_role("alert").filter(has_text="email")).to_be_visible()
++    expect(pulsante).to_be_enabled()
++    assert len(trattenute) == 1
++
++
++def test_paginazione_con_doppio_clic_ed_errore_resta_su_pagine_valide(
++    page, server, pagina_prova
++):
++    entra(page, server)
++    for n in range(1, 6):
++        crea_persona(page, server, f"Rossi{n}", f"rossi{n}@example.org")
++    page.goto(f"{server}/prova")
++    stato = page.locator(".paginazione span")
++    successiva = page.get_by_role("button", name="Successiva")
++    precedente = page.get_by_role("button", name="Precedente")
++    expect(stato).to_have_text("Pagina 1 di 3 (5 in totale)")
++
++    # Due clic prima della risposta avanzano di una sola pagina.
++    successiva.evaluate("pulsante => { pulsante.click(); pulsante.click(); }")
++    expect(stato).to_have_text("Pagina 2 di 3 (5 in totale)")
++    expect(page.get_by_role("cell", name="Rossi3", exact=True)).to_be_visible()
++
++    # Dopo un errore si riparte dalla pagina mostrata.
++    elenco = re.compile(r"/api/persone\?")
++    page.route(elenco, lambda route: route.abort())
++    precedente.click()
++    expect(page.get_by_text("Server non raggiungibile. Riprovare.")).to_be_visible()
++    page.unroute(elenco)
++    successiva.click()
++    expect(stato).to_have_text("Pagina 3 di 3 (5 in totale)")
++    expect(successiva).to_be_disabled()
++
++
++def test_form_di_modifica_propone_i_valori_correnti(page, server, pagina_prova):
++    entra(page, server)
++    page.goto(f"{server}/prova")
++
++    valori = page.evaluate(
++        """async () => {
++          const { creaForm } = await import("/static/js/form.js");
++          const form = creaForm({
++            campi: [
++              { nome: "nome", etichetta: "Nome", value: "Proiettore" },
++              { nome: "descrizione", etichetta: "Descrizione", tipo: "textarea",
++                value: "<b>Full HD</b>" },
++              { nome: "note", etichetta: "Note", tipo: "textarea", value: null },
++            ],
++            suInvio: () => {},
++          });
++          return Object.fromEntries(new FormData(form));
++        }"""
++    )
++
++    assert valori == {"nome": "Proiettore", "descrizione": "<b>Full HD</b>", "note": ""}
++
++
++@pytest.mark.parametrize(
++    ("scelta", "atteso"), [("Elimina", True), ("Annulla", False), ("Escape", False)]
++)
++def test_conferma_vale_solo_se_accettata(page, server, pagina_prova, scelta, atteso):
++    entra(page, server)
++    page.goto(f"{server}/prova")
++    page.evaluate(
++        """async () => {
++          const { conferma } = await import("/static/js/conferma.js");
++          window.esito = conferma("Eliminare la copia?", "Elimina");
++        }"""
++    )
++    finestra = page.get_by_role("dialog")
++    expect(finestra).to_contain_text("Eliminare la copia?")
++
++    if scelta == "Escape":
++        page.keyboard.press("Escape")
++    else:
++        finestra.get_by_role("button", name=scelta).click()
++
++    assert page.evaluate("window.esito") is atteso
++    expect(finestra).to_have_count(0)
++
++
++def test_nessun_inserimento_di_html_nei_sorgenti_js():
++    sorgenti = [*STATIC.rglob("*.js"), *STATIC.rglob("*.html")]
++    assert any(file.suffix == ".js" for file in sorgenti)
++
++    vietati = re.compile(r"innerHTML|outerHTML|insertAdjacentHTML")
++    trovati = [
++        str(file.relative_to(STATIC))
++        for file in sorgenti
++        if vietati.search(file.read_text(encoding="utf-8"))
++    ]
++    assert trovati == []

@@ -1,0 +1,730 @@
+diff --git a/app/main.py b/app/main.py
+index 22e07b4..ae18d65 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -14,7 +14,7 @@ from app.config import Settings, load_settings
+ from app.db import create_db_engine, init_schema
+ from app.errors import register_error_handlers
+ from app.protezione import Protezione
+-from app.routers import attrezzature, auth, copie, persone, prestiti
++from app.routers import attrezzature, auth, copie, persone, prenotazioni, prestiti
+ from app.services.autenticazione import Autenticazione, Sessioni
+ from app.services.riserve import allinea
+ 
+@@ -64,6 +64,7 @@ def create_app(settings: Settings | None = None, clock: Clock | None = None) ->
+     app.include_router(persone.router)
+     app.include_router(copie.router)
+     app.include_router(prestiti.router)
++    app.include_router(prenotazioni.router)
+     app.add_api_route("/login", _pagina_login, methods=["GET", "HEAD"])
+     app.mount("/static", StaticFiles(directory=_STATIC), name="static")
+     return app
+diff --git a/app/routers/prenotazioni.py b/app/routers/prenotazioni.py
+new file mode 100644
+index 0000000..9839e0b
+--- /dev/null
++++ b/app/routers/prenotazioni.py
+@@ -0,0 +1,101 @@
++"""Endpoint delle prenotazioni e delle riserve in corso (specifica §2.8)."""
++
++from datetime import date, datetime
++from typing import Annotated
++
++from fastapi import APIRouter, Path, Query, Request
++from pydantic import BaseModel, ConfigDict, Field
++
++from app.models import StatoPrenotazione
++from app.pagination import Pagina, ParametriPagina, impagina
++from app.routers.copie import RiservaAssegnata
++from app.schemas import Schema
++from app.services import prenotazioni
++from app.uow import UnitaDiLavoro
++
++# Oltre il massimo intero di SQLite la query fallirebbe.
++IdPrenotazione = Annotated[int, Path(gt=0, lt=2**63)]
++
++
++class NuovaPrenotazione(Schema):
++    persona_id: int = Field(strict=True, gt=0, lt=2**63)
++    attrezzatura_id: int = Field(strict=True, gt=0, lt=2**63)
++
++
++class PrenotazioneCreata(BaseModel):
++    id: int
++    persona_id: int
++    attrezzatura_id: int
++    stato: StatoPrenotazione
++    posizione: int
++    creata_il: datetime
++
++
++class RiservaSuccessiva(RiservaAssegnata):
++    copia_id: int
++
++
++class PrenotazioneAnnullata(BaseModel):
++    id: int
++    stato: StatoPrenotazione
++    riserva_successiva: RiservaSuccessiva | None
++
++
++class PersonaRiserva(BaseModel):
++    model_config = ConfigDict(from_attributes=True)
++
++    id: int
++    nome: str
++    cognome: str
++    email: str
++
++
++class AttrezzaturaRiserva(BaseModel):
++    model_config = ConfigDict(from_attributes=True)
++
++    id: int
++    nome: str
++
++
++class CopiaRiserva(BaseModel):
++    model_config = ConfigDict(from_attributes=True)
++
++    id: int
++    codice_inventario: str
++
++
++class VoceRiserva(BaseModel):
++    prenotazione_id: int
++    persona: PersonaRiserva
++    attrezzatura: AttrezzaturaRiserva
++    copia: CopiaRiserva
++    data_assegnazione: date
++    ultimo_giorno: date
++
++
++router = APIRouter()
++
++
++@router.post("/api/prenotazioni", status_code=201, response_model=PrenotazioneCreata)
++def crea(dati: NuovaPrenotazione, request: Request, session: UnitaDiLavoro):
++    adesso = request.app.state.clock.adesso()
++    return prenotazioni.crea(session, dati.persona_id, dati.attrezzatura_id, adesso)
++
++
++@router.post(
++    "/api/prenotazioni/{prenotazione_id}/annulla",
++    response_model=PrenotazioneAnnullata,
++)
++def annulla(
++    prenotazione_id: IdPrenotazione, request: Request, session: UnitaDiLavoro
++):
++    oggi = request.app.state.clock.oggi()
++    return prenotazioni.annulla(session, prenotazione_id, oggi)
++
++
++@router.get("/api/riserve", response_model=Pagina[VoceRiserva])
++def riserve(
++    parametri: Annotated[ParametriPagina, Query()], session: UnitaDiLavoro
++):
++    pagina = impagina(session, prenotazioni.riserve_in_corso(), parametri)
++    return pagina | {"items": prenotazioni.voci_riserve(session, pagina["items"])}
+diff --git a/app/services/prenotazioni.py b/app/services/prenotazioni.py
+new file mode 100644
+index 0000000..88b724b
+--- /dev/null
++++ b/app/services/prenotazioni.py
+@@ -0,0 +1,164 @@
++"""Creazione e annullamento delle prenotazioni, riserve in corso.
++
++Specifica §2.8; BR-08, BR-16, BR-17, BR-21.
++
++Ogni funzione lavora nella transazione del chiamante e non fa commit. `oggi` e
++`adesso` vengono sempre dal Clock del chiamante.
++"""
++
++from datetime import date, datetime
++
++from sqlalchemy import Select, select
++from sqlalchemy.orm import Session
++
++from app.domain.coda import posizione_in_coda
++from app.domain.conteggi import conteggi_attrezzature
++from app.domain.errors import Conflitto, NonTrovato
++from app.models import (
++    Attrezzatura,
++    Copia,
++    Persona,
++    Prenotazione,
++    Prestito,
++    Riserva,
++    StatoPrenotazione,
++    StatoRiserva,
++)
++from app.services import riserve
++
++_APERTE = (StatoPrenotazione.IN_ATTESA, StatoPrenotazione.RISERVATA)
++
++
++def crea(
++    session: Session, persona_id: int, attrezzatura_id: int, adesso: datetime
++) -> dict:
++    """Mette la persona in coda; blocco, limite e scaduti non contano (BR-16)."""
++    persona = session.get(Persona, persona_id)
++    if persona is None:
++        raise NonTrovato("PERSONA_NON_TROVATA", "Persona non trovata.")
++    if session.get(Attrezzatura, attrezzatura_id) is None:
++        raise NonTrovato("ATTREZZATURA_NON_TROVATA", "Attrezzatura non trovata.")
++    _verifica_prenotabile(session, persona, attrezzatura_id)
++
++    prenotazione = Prenotazione(
++        persona_id=persona.id,
++        attrezzatura_id=attrezzatura_id,
++        creata_il=adesso,
++        stato=StatoPrenotazione.IN_ATTESA,
++    )
++    session.add(prenotazione)
++    session.flush()
++    return {
++        "id": prenotazione.id,
++        "persona_id": prenotazione.persona_id,
++        "attrezzatura_id": prenotazione.attrezzatura_id,
++        "stato": prenotazione.stato,
++        "posizione": posizione_in_coda(session, prenotazione.id),
++        "creata_il": adesso,
++    }
++
++
++def annulla(session: Session, prenotazione_id: int, oggi: date) -> dict:
++    """Annulla una prenotazione aperta; la copia riservata passa oltre (BR-21)."""
++    prenotazione = session.get(Prenotazione, prenotazione_id)
++    if prenotazione is None:
++        raise NonTrovato("PRENOTAZIONE_NON_TROVATA", "Prenotazione non trovata.")
++    if prenotazione.stato not in _APERTE:
++        raise Conflitto("PRENOTAZIONE_NON_APERTA", "La prenotazione non è aperta.")
++
++    riserva = riserve.chiudi_prenotazione(
++        session, prenotazione, StatoPrenotazione.ANNULLATA, oggi
++    )
++    successiva = None
++    if riserva is not None:
++        subentrante = session.get_one(Prenotazione, riserva.prenotazione_id)
++        successiva = {
++            "prenotazione_id": subentrante.id,
++            "persona_id": subentrante.persona_id,
++            "copia_id": riserva.copia_id,
++            "ultimo_giorno": riserva.ultimo_giorno,
++        }
++    return {
++        "id": prenotazione.id,
++        "stato": prenotazione.stato,
++        "riserva_successiva": successiva,
++    }
++
++
++def riserve_in_corso() -> Select:
++    """Query delle riserve attive, dalla più vicina alla scadenza."""
++    return (
++        select(Riserva)
++        .join(Prenotazione, Prenotazione.id == Riserva.prenotazione_id)
++        .where(Riserva.stato == StatoRiserva.ATTIVA)
++        .order_by(Riserva.ultimo_giorno, Prenotazione.creata_il, Prenotazione.id)
++    )
++
++
++def voci_riserve(session: Session, attive: list[Riserva]) -> list[dict]:
++    """Persona, attrezzatura e copia di una pagina, con una sola query (BR-52)."""
++    query = (
++        select(Riserva.id, Persona, Attrezzatura, Copia)
++        .join(Prenotazione, Prenotazione.id == Riserva.prenotazione_id)
++        .join(Persona, Persona.id == Prenotazione.persona_id)
++        .join(Copia, Copia.id == Riserva.copia_id)
++        .join(Attrezzatura, Attrezzatura.id == Copia.attrezzatura_id)
++        .where(Riserva.id.in_([riserva.id for riserva in attive]))
++    )
++    dati = {riserva_id: resto for riserva_id, *resto in session.execute(query)}
++    voci = []
++    for riserva in attive:
++        persona, attrezzatura, copia = dati[riserva.id]
++        voci.append(
++            {
++                "prenotazione_id": riserva.prenotazione_id,
++                "persona": persona,
++                "attrezzatura": attrezzatura,
++                "copia": copia,
++                "data_assegnazione": riserva.data_assegnazione,
++                "ultimo_giorno": riserva.ultimo_giorno,
++            }
++        )
++    return voci
++
++
++def _verifica_prenotabile(
++    session: Session, persona: Persona, attrezzatura_id: int
++) -> None:
++    """Con più impedimenti vale il primo nell'ordine della specifica (§2.8)."""
++    if not persona.attiva:
++        raise Conflitto("PERSONA_DISATTIVATA", "La persona è disattivata.")
++    conteggi = conteggi_attrezzature(session, [attrezzatura_id])[attrezzatura_id]
++    if not conteggi.in_servizio:
++        raise Conflitto(
++            "NESSUNA_COPIA_IN_SERVIZIO", "L'attrezzatura non ha copie in servizio."
++        )
++    if conteggi.disponibili:
++        raise Conflitto(
++            "COPIE_DISPONIBILI", "Ci sono copie disponibili: registrare un prestito."
++        )
++    aperta = select(Prenotazione.id).where(
++        Prenotazione.persona_id == persona.id,
++        Prenotazione.attrezzatura_id == attrezzatura_id,
++        Prenotazione.stato.in_(_APERTE),
++    )
++    if session.scalar(aperta) is not None:
++        raise Conflitto(
++            "PRENOTAZIONE_GIA_APERTA",
++            "La persona ha già una prenotazione aperta per l'attrezzatura.",
++        )
++    attivo = (
++        select(Prestito.id)
++        .join(Copia, Copia.id == Prestito.copia_id)
++        .where(
++            Prestito.persona_id == persona.id,
++            Prestito.data_restituzione.is_(None),
++            Copia.attrezzatura_id == attrezzatura_id,
++        )
++        .limit(1)
++    )
++    if session.scalar(attivo) is not None:
++        raise Conflitto(
++            "PRESTITO_GIA_ATTIVO",
++            "La persona ha già in prestito questa attrezzatura.",
++        )
+diff --git a/tests/test_task_014.py b/tests/test_task_014.py
+new file mode 100644
+index 0000000..792d8e7
+--- /dev/null
++++ b/tests/test_task_014.py
+@@ -0,0 +1,426 @@
++"""Test di accettazione del task-014: prenotazioni e riserve (specifica §2.8)."""
++
++from datetime import UTC, date, datetime, timedelta
++
++import pytest
++from fastapi.testclient import TestClient
++from sqlalchemy import select
++from sqlalchemy.orm import Session
++
++from app.models import (
++    Attrezzatura,
++    Copia,
++    PeriodoServizio,
++    Persona,
++    Prenotazione,
++    Prestito,
++    Riserva,
++    StatoPrenotazione,
++    StatoRiserva,
++)
++
++OGGI = date(2026, 12, 24)
++
++
++@pytest.fixture
++def client(client_autenticato):
++    return client_autenticato
++
++
++def salva(app, oggetto):
++    with Session(app.state.engine) as session, session.begin():
++        session.add(oggetto)
++        session.flush()
++        return oggetto.id
++
++
++def leggi(app, modello, oggetto_id):
++    with Session(app.state.engine) as session:
++        return session.get_one(modello, oggetto_id)
++
++
++def crea_persona(app, n=1, attiva=True):
++    return salva(
++        app,
++        Persona(
++            nome=f"Nome{n}", cognome="Test", email=f"p{n}@example.org", attiva=attiva
++        ),
++    )
++
++
++def crea_attrezzatura(app, n=1):
++    return salva(app, Attrezzatura(codice=f"A-{n}", nome=f"Proiettore {n}"))
++
++
++def crea_copia(app, attrezzatura_id, n=1, in_servizio=True):
++    copia = salva(
++        app, Copia(attrezzatura_id=attrezzatura_id, codice_inventario=f"INV-{n}")
++    )
++    fine = {} if in_servizio else {"data_fine": OGGI, "motivo_fine": "RITIRATA"}
++    salva(app, PeriodoServizio(copia_id=copia, data_inizio=date(2026, 1, 1), **fine))
++    return copia
++
++
++def presta(app, copia_id, persona_id, scadenza=OGGI, **campi):
++    return salva(
++        app,
++        Prestito(
++            persona_id=persona_id,
++            copia_id=copia_id,
++            data_inizio=scadenza - timedelta(days=14),
++            scadenza=scadenza,
++            **campi,
++        ),
++    )
++
++
++def occupata(app, n=1):
++    """Attrezzatura prenotabile: l'unica copia è in prestito a un'altra persona."""
++    attrezzatura = crea_attrezzatura(app, n)
++    copia = crea_copia(app, attrezzatura, n)
++    presta(app, copia, crea_persona(app, 100 + n))
++    return attrezzatura
++
++
++def in_coda(app, attrezzatura_id, persona_id, giorno=1, stato="IN_ATTESA"):
++    return salva(
++        app,
++        Prenotazione(
++            persona_id=persona_id,
++            attrezzatura_id=attrezzatura_id,
++            creata_il=datetime(2026, 12, giorno, tzinfo=UTC),
++            stato=stato,
++        ),
++    )
++
++
++def riserva(app, prenotazione_id, copia_id, g=OGGI):
++    return salva(
++        app,
++        Riserva(
++            prenotazione_id=prenotazione_id,
++            copia_id=copia_id,
++            data_assegnazione=g,
++            ultimo_giorno=g + timedelta(days=2),
++            stato="ATTIVA",
++        ),
++    )
++
++
++def prenota(client, persona_id, attrezzatura_id):
++    return client.post(
++        "/api/prenotazioni",
++        json={"persona_id": persona_id, "attrezzatura_id": attrezzatura_id},
++    )
++
++
++def annulla(client, prenotazione_id):
++    return client.post(f"/api/prenotazioni/{prenotazione_id}/annulla")
++
++
++def elenco_riserve(client, **query):
++    risposta = client.get("/api/riserve", params=query)
++    assert risposta.status_code == 200, risposta.text
++    return risposta.json()
++
++
++def errore(risposta, status, code):
++    assert risposta.status_code == status, risposta.text
++    assert risposta.json()["error"]["code"] == code
++
++
++def riserve_attive(app):
++    with Session(app.state.engine) as session:
++        query = select(Riserva).where(Riserva.stato == StatoRiserva.ATTIVA)
++        return [(r.prenotazione_id, r.copia_id) for r in session.scalars(query)]
++
++
++# --- POST /api/prenotazioni ---
++
++
++def test_prenotazione_in_coda(app, client):
++    attrezzatura = occupata(app)
++    in_coda(app, attrezzatura, crea_persona(app, 1))
++    persona = crea_persona(app, 2)
++
++    risposta = prenota(client, persona, attrezzatura)
++
++    assert risposta.status_code == 201, risposta.text
++    dati = risposta.json()
++    assert dati == {
++        "id": dati["id"],
++        "persona_id": persona,
++        "attrezzatura_id": attrezzatura,
++        "stato": "IN_ATTESA",
++        "posizione": 2,
++        "creata_il": "2026-12-24T13:00:00+01:00",
++    }
++    salvata = leggi(app, Prenotazione, dati["id"])
++    assert salvata.stato == StatoPrenotazione.IN_ATTESA
++    assert salvata.creata_il == datetime(2026, 12, 24, 12, tzinfo=UTC)
++
++
++def test_prenotazione_con_sole_copie_riservate(app, client):
++    attrezzatura = crea_attrezzatura(app)
++    copia = crea_copia(app, attrezzatura)
++    titolare = in_coda(app, attrezzatura, crea_persona(app, 1), stato="RISERVATA")
++    riserva(app, titolare, copia)
++
++    risposta = prenota(client, crea_persona(app, 2), attrezzatura)
++
++    assert risposta.status_code == 201, risposta.text
++    assert risposta.json()["posizione"] == 1
++
++
++@pytest.mark.parametrize("impedimento", ["bloccata", "al_limite", "scaduti"])
++def test_persona_non_idonea_puo_prenotare(app, client, impedimento):
++    attrezzatura = occupata(app)
++    persona = crea_persona(app)
++    altra = crea_attrezzatura(app, 2)
++    if impedimento == "bloccata":
++        presta(
++            app,
++            crea_copia(app, altra, 2),
++            persona,
++            scadenza=OGGI - timedelta(days=10),
++            data_restituzione=OGGI - timedelta(days=1),
++            esito="REGOLARE",
++        )
++    elif impedimento == "al_limite":
++        for n in (2, 3, 4):
++            presta(app, crea_copia(app, altra, n), persona)
++    else:
++        presta(app, crea_copia(app, altra, 2), persona, OGGI - timedelta(days=1))
++    scheda = client.get(f"/api/persone/{persona}").json()
++    assert scheda["idoneita"]["idonea"] is False
++
++    assert prenota(client, persona, attrezzatura).status_code == 201
++
++
++def test_persona_o_attrezzatura_inesistente(app, client):
++    attrezzatura = occupata(app)
++
++    errore(prenota(client, 999, attrezzatura), 404, "PERSONA_NON_TROVATA")
++    errore(prenota(client, crea_persona(app), 999), 404, "ATTREZZATURA_NON_TROVATA")
++
++
++def test_persona_disattivata(app, client):
++    attrezzatura = occupata(app)
++    persona = crea_persona(app, attiva=False)
++
++    errore(prenota(client, persona, attrezzatura), 409, "PERSONA_DISATTIVATA")
++
++
++@pytest.mark.parametrize("copia_ritirata", [False, True])
++def test_nessuna_copia_in_servizio(app, client, copia_ritirata):
++    attrezzatura = crea_attrezzatura(app)
++    if copia_ritirata:
++        crea_copia(app, attrezzatura, in_servizio=False)
++
++    risposta = prenota(client, crea_persona(app), attrezzatura)
++
++    errore(risposta, 409, "NESSUNA_COPIA_IN_SERVIZIO")
++
++
++def test_copie_disponibili(app, client):
++    attrezzatura = occupata(app)
++    crea_copia(app, attrezzatura, 2)
++
++    risposta = prenota(client, crea_persona(app), attrezzatura)
++
++    errore(risposta, 409, "COPIE_DISPONIBILI")
++
++
++@pytest.mark.parametrize("stato", ["IN_ATTESA", "RISERVATA"])
++def test_prenotazione_gia_aperta(app, client, stato):
++    attrezzatura = occupata(app)
++    persona = crea_persona(app)
++    in_coda(app, attrezzatura, persona, stato=stato)
++
++    risposta = prenota(client, persona, attrezzatura)
++
++    errore(risposta, 409, "PRENOTAZIONE_GIA_APERTA")
++
++
++def test_prestito_gia_attivo(app, client):
++    attrezzatura = crea_attrezzatura(app)
++    persona = crea_persona(app)
++    presta(app, crea_copia(app, attrezzatura), persona)
++
++    risposta = prenota(client, persona, attrezzatura)
++
++    errore(risposta, 409, "PRESTITO_GIA_ATTIVO")
++
++
++@pytest.mark.parametrize(
++    "corpo",
++    [
++        {},
++        {"persona_id": 1},
++        {"persona_id": 0, "attrezzatura_id": 1},
++        {"persona_id": "1", "attrezzatura_id": 1},
++        {"persona_id": 1, "attrezzatura_id": 2**63},
++        {"persona_id": 1, "attrezzatura_id": 1, "stato": "RISERVATA"},
++    ],
++)
++def test_corpo_non_valido(client, corpo):
++    errore(client.post("/api/prenotazioni", json=corpo), 422, "VALIDAZIONE")
++
++
++# --- POST /api/prenotazioni/{id}/annulla ---
++
++
++def test_annullare_una_riserva_passa_la_copia_al_successivo(app, client):
++    attrezzatura = crea_attrezzatura(app)
++    copia = crea_copia(app, attrezzatura)
++    prima = in_coda(app, attrezzatura, crea_persona(app, 1), 1, "RISERVATA")
++    riserva(app, prima, copia, g=OGGI - timedelta(days=1))
++    terza = in_coda(app, attrezzatura, crea_persona(app, 3), giorno=3)
++    persona = crea_persona(app, 2)
++    seconda = in_coda(app, attrezzatura, persona, giorno=2)
++
++    risposta = annulla(client, prima)
++
++    assert risposta.status_code == 200, risposta.text
++    assert risposta.json() == {
++        "id": prima,
++        "stato": "ANNULLATA",
++        "riserva_successiva": {
++            "prenotazione_id": seconda,
++            "persona_id": persona,
++            "copia_id": copia,
++            "ultimo_giorno": "2026-12-26",
++        },
++    }
++    assert leggi(app, Prenotazione, prima).data_chiusura == OGGI
++    assert leggi(app, Prenotazione, seconda).stato == StatoPrenotazione.RISERVATA
++    assert leggi(app, Prenotazione, terza).stato == StatoPrenotazione.IN_ATTESA
++    assert riserve_attive(app) == [(seconda, copia)]
++    assert elenco_riserve(client)["items"][0]["data_assegnazione"] == "2026-12-24"
++
++
++def test_annullare_una_riserva_con_coda_vuota(app, client):
++    attrezzatura = crea_attrezzatura(app)
++    prima = in_coda(app, attrezzatura, crea_persona(app), stato="RISERVATA")
++    riserva(app, prima, crea_copia(app, attrezzatura))
++
++    risposta = annulla(client, prima)
++
++    assert risposta.status_code == 200, risposta.text
++    assert risposta.json()["riserva_successiva"] is None
++    assert riserve_attive(app) == []
++
++
++def test_annullare_una_prenotazione_in_attesa(app, client):
++    attrezzatura = occupata(app)
++    prima = in_coda(app, attrezzatura, crea_persona(app, 1), giorno=1)
++    seconda = in_coda(app, attrezzatura, crea_persona(app, 2), giorno=2)
++
++    risposta = annulla(client, prima)
++
++    assert risposta.status_code == 200, risposta.text
++    assert risposta.json() == {
++        "id": prima,
++        "stato": "ANNULLATA",
++        "riserva_successiva": None,
++    }
++    assert leggi(app, Prenotazione, seconda).stato == StatoPrenotazione.IN_ATTESA
++
++
++def test_annullare_una_riserva_scaduta_ieri(app, client):
++    attrezzatura = crea_attrezzatura(app)
++    copia = crea_copia(app, attrezzatura)
++    prima = in_coda(app, attrezzatura, crea_persona(app, 1), 1, "RISERVATA")
++    # Ultimo giorno utile: 23/12.
++    riserva(app, prima, copia, g=OGGI - timedelta(days=3))
++    seconda = in_coda(app, attrezzatura, crea_persona(app, 2), giorno=2)
++
++    errore(annulla(client, prima), 409, "PRENOTAZIONE_NON_APERTA")
++
++    # L'allineamento resta valido anche se l'annullamento è rifiutato.
++    assert leggi(app, Prenotazione, prima).stato == StatoPrenotazione.SCADUTA
++    assert leggi(app, Prenotazione, seconda).stato == StatoPrenotazione.RISERVATA
++    assert riserve_attive(app) == [(seconda, copia)]
++    [voce] = elenco_riserve(client)["items"]
++    assert (voce["prenotazione_id"], voce["ultimo_giorno"]) == (seconda, "2026-12-26")
++
++
++@pytest.mark.parametrize("stato", ["ANNULLATA", "EVASA", "SCADUTA"])
++def test_annullare_una_prenotazione_chiusa(app, client, stato):
++    prenotazione = in_coda(
++        app, crea_attrezzatura(app), crea_persona(app), stato=stato
++    )
++
++    errore(annulla(client, prenotazione), 409, "PRENOTAZIONE_NON_APERTA")
++
++
++def test_annullare_prenotazione_inesistente_o_id_non_valido(client):
++    errore(annulla(client, 999), 404, "PRENOTAZIONE_NON_TROVATA")
++    for prenotazione_id in ("abc", 0, 2**63):
++        errore(annulla(client, prenotazione_id), 422, "VALIDAZIONE")
++
++
++# --- GET /api/riserve ---
++
++
++def test_riserve_in_corso_ordinate_e_paginate(app, client):
++    attese = []
++    # Inserite in ordine diverso da quello di scadenza.
++    for n, giorni_fa in ((1, 0), (2, 2), (3, 1)):
++        attrezzatura = crea_attrezzatura(app, n)
++        copia = crea_copia(app, attrezzatura, n)
++        persona = crea_persona(app, n)
++        prenotazione = in_coda(app, attrezzatura, persona, stato="RISERVATA")
++        g = OGGI - timedelta(days=giorni_fa)
++        riserva(app, prenotazione, copia, g)
++        attese.append(
++            {
++                "prenotazione_id": prenotazione,
++                "persona": {
++                    "id": persona,
++                    "nome": f"Nome{n}",
++                    "cognome": "Test",
++                    "email": f"p{n}@example.org",
++                },
++                "attrezzatura": {"id": attrezzatura, "nome": f"Proiettore {n}"},
++                "copia": {"id": copia, "codice_inventario": f"INV-{n}"},
++                "data_assegnazione": g.isoformat(),
++                "ultimo_giorno": (g + timedelta(days=2)).isoformat(),
++            }
++        )
++    in_coda(app, occupata(app, 4), crea_persona(app, 4))  # in attesa: esclusa
++    ordinate = [attese[1], attese[2], attese[0]]
++
++    assert elenco_riserve(client) == {
++        "items": ordinate,
++        "page": 1,
++        "page_size": 50,
++        "total": 3,
++    }
++    assert elenco_riserve(client, page=2, page_size=2) == {
++        "items": ordinate[2:],
++        "page": 2,
++        "page_size": 2,
++        "total": 3,
++    }
++
++
++@pytest.mark.parametrize(
++    "query", [{"page": 0}, {"page_size": 201}, {"page": "x"}, {"q": "a"}]
++)
++def test_riserve_con_query_non_valida(client, query):
++    errore(client.get("/api/riserve", params=query), 422, "VALIDAZIONE")
++
++
++# --- sessione e CSRF ---
++
++
++def test_sessione_e_csrf_richiesti(app, client):
++    del client.headers["X-CSRF-Token"]
++    errore(prenota(client, 1, 1), 403, "CSRF_NON_VALIDO")
++    errore(annulla(client, 1), 403, "CSRF_NON_VALIDO")
++
++    anonimo = TestClient(app)
++    errore(prenota(anonimo, 1, 1), 401, "NON_AUTENTICATO")
++    errore(annulla(anonimo, 1), 401, "NON_AUTENTICATO")
++    errore(anonimo.get("/api/riserve"), 401, "NON_AUTENTICATO")

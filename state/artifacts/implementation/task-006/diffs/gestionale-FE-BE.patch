@@ -1,0 +1,686 @@
+diff --git a/app/main.py b/app/main.py
+index e9c9e56..22b322a 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -9,7 +9,7 @@ from app.clock import Clock
+ from app.config import Settings, load_settings
+ from app.db import create_db_engine, init_schema
+ from app.errors import register_error_handlers
+-from app.services.allineamento import allinea
++from app.services.riserve import allinea
+ 
+ 
+ def create_app(settings: Settings | None = None, clock: Clock | None = None) -> FastAPI:
+diff --git a/app/services/allineamento.py b/app/services/allineamento.py
+deleted file mode 100644
+index b52258e..0000000
+--- a/app/services/allineamento.py
++++ /dev/null
+@@ -1,9 +0,0 @@
+-"""Allineamento delle riserve (specifica §4.5), eseguito prima di ogni operazione."""
+-
+-from datetime import date
+-
+-from sqlalchemy.orm import Session
+-
+-
+-def allinea(session: Session, oggi: date) -> None:
+-    """Non ancora implementato: non modifica nulla."""
+diff --git a/app/services/riserve.py b/app/services/riserve.py
+new file mode 100644
+index 0000000..2aa91af
+--- /dev/null
++++ b/app/services/riserve.py
+@@ -0,0 +1,206 @@
++"""Ciclo di vita delle riserve (specifica §4.5, BR-18, BR-19, BR-21, BR-22, BR-23).
++
++È l'unico modulo che scrive sulla tabella RISERVA e che porta una prenotazione
++dentro o fuori dallo stato RISERVATA: gli altri servizi passano da qui.
++
++Ogni funzione lavora nella transazione del chiamante e non fa commit. `oggi`
++viene sempre dal Clock del chiamante.
++"""
++
++from dataclasses import dataclass
++from datetime import date, timedelta
++from enum import StrEnum
++
++from sqlalchemy import select
++from sqlalchemy.orm import Session
++
++from app.domain.copie import StatoCopia, stato_copia, stato_copia_sql
++from app.models import (
++    Copia,
++    PeriodoServizio,
++    Prenotazione,
++    Riserva,
++    StatoPrenotazione,
++    StatoRiserva,
++)
++
++# L'ultimo giorno utile è G + 2 (BR-19).
++DURATA_RISERVA = timedelta(days=2)
++
++_APERTE = (StatoPrenotazione.IN_ATTESA, StatoPrenotazione.RISERVATA)
++_CHIUSURE = (StatoPrenotazione.ANNULLATA, StatoPrenotazione.EVASA)
++
++
++class EsitoRitiro(StrEnum):
++    RIASSEGNATA = "RIASSEGNATA"
++    TORNATA_IN_ATTESA = "TORNATA_IN_ATTESA"
++
++
++@dataclass(frozen=True)
++class EffettoRitiro:
++    """Cosa è successo alla prenotazione che aveva riservata la copia ritirata."""
++
++    prenotazione_id: int
++    esito: EsitoRitiro
++    nuova_copia_id: int | None = None
++
++
++def assegna_copia_libera(session: Session, copia: Copia, g: date) -> Riserva | None:
++    """Riserva la copia al primo in coda, anche se non idoneo (BR-18).
++
++    Restituisce `None`, senza modifiche, se la copia non è libera e in servizio
++    o se nessuno è in attesa.
++    """
++    if stato_copia(session, copia.id) != StatoCopia.DISPONIBILE:
++        return None
++    prima = session.scalars(
++        select(Prenotazione)
++        .where(
++            Prenotazione.attrezzatura_id == copia.attrezzatura_id,
++            Prenotazione.stato == StatoPrenotazione.IN_ATTESA,
++        )
++        .order_by(Prenotazione.creata_il, Prenotazione.id)
++        .limit(1)
++    ).first()
++    if prima is None:
++        return None
++    return _riserva(session, prima, copia.id, g, g + DURATA_RISERVA)
++
++
++def chiudi_prenotazione(
++    session: Session,
++    prenotazione: Prenotazione,
++    esito: StatoPrenotazione,
++    oggi: date,
++    copia_prestata: Copia | None = None,
++) -> Riserva | None:
++    """Chiude una prenotazione aperta come ANNULLATA o EVASA (BR-21, BR-23).
++
++    Per EVASA va indicata la copia prestata. La copia eventualmente liberata è
++    assegnata con G = oggi: restituisce la nuova riserva, se c'è.
++    """
++    if esito not in _CHIUSURE:
++        raise ValueError(f"Esito di chiusura non ammesso: {esito}")
++    if (esito == StatoPrenotazione.EVASA) != (copia_prestata is not None):
++        raise ValueError("La copia prestata va indicata solo per l'esito EVASA.")
++    if prenotazione.stato not in _APERTE:
++        raise ValueError("La prenotazione non è aperta.")
++
++    riserva = _riserva_attiva(session, Riserva.prenotazione_id == prenotazione.id)
++    prenotazione.stato = esito
++    prenotazione.data_chiusura = oggi
++
++    liberata = None
++    if riserva is not None:
++        if esito == StatoPrenotazione.ANNULLATA:
++            riserva.stato = StatoRiserva.ANNULLATA
++            liberata = riserva.copia_id
++        elif riserva.copia_id == copia_prestata.id:
++            riserva.stato = StatoRiserva.EVASA
++        else:
++            riserva.stato = StatoRiserva.SOSTITUITA
++            liberata = riserva.copia_id
++    session.flush()
++
++    if liberata is None:
++        return None
++    return assegna_copia_libera(session, session.get_one(Copia, liberata), oggi)
++
++
++def ritira_copia_riservata(session: Session, copia: Copia) -> EffettoRitiro | None:
++    """Sposta altrove la riserva di una copia appena messa fuori servizio (BR-22).
++
++    Va chiamata dopo aver chiuso il periodo di servizio. Restituisce `None` se
++    la copia non era riservata.
++    """
++    in_servizio = session.scalars(
++        select(PeriodoServizio.id).where(
++            PeriodoServizio.copia_id == copia.id, PeriodoServizio.data_fine.is_(None)
++        )
++    ).first()
++    if in_servizio is not None:
++        raise ValueError("Il periodo di servizio va chiuso prima del ritiro.")
++
++    riserva = _riserva_attiva(session, Riserva.copia_id == copia.id)
++    if riserva is None:
++        return None
++    prenotazione = session.get_one(Prenotazione, riserva.prenotazione_id)
++    riserva.stato = StatoRiserva.SOSTITUITA
++    session.flush()
++
++    sostituta = session.scalars(
++        select(Copia)
++        .where(
++            Copia.attrezzatura_id == copia.attrezzatura_id,
++            stato_copia_sql() == StatoCopia.DISPONIBILE,
++        )
++        .order_by(Copia.id)
++        .limit(1)
++    ).first()
++    if sostituta is None:
++        # `creata_il` non cambia: la prenotazione riprende il suo posto in coda.
++        prenotazione.stato = StatoPrenotazione.IN_ATTESA
++        session.flush()
++        return EffettoRitiro(prenotazione.id, EsitoRitiro.TORNATA_IN_ATTESA)
++
++    _riserva(
++        session,
++        prenotazione,
++        sostituta.id,
++        riserva.data_assegnazione,
++        riserva.ultimo_giorno,
++    )
++    return EffettoRitiro(prenotazione.id, EsitoRitiro.RIASSEGNATA, sostituta.id)
++
++
++def allinea(session: Session, oggi: date) -> None:
++    """Fa scadere le riserve oltre termine e scorre le code (§4.5, BR-20).
++
++    Le date sono quelle teoriche: chi subentra ha G = giorno successivo alla
++    scadenza, qualunque sia `oggi`. Può quindi scadere a sua volta nella stessa
++    esecuzione. Una seconda esecuzione non trova più nulla da fare.
++    """
++    scadute = (
++        select(Riserva, Prenotazione)
++        .join(Prenotazione, Prenotazione.id == Riserva.prenotazione_id)
++        .where(Riserva.stato == StatoRiserva.ATTIVA, Riserva.ultimo_giorno < oggi)
++        .order_by(Riserva.ultimo_giorno, Prenotazione.creata_il, Prenotazione.id)
++        .limit(1)
++    )
++    # Una alla volta: ogni passaggio può creare una riserva già scaduta.
++    while (riga := session.execute(scadute).first()) is not None:
++        riserva, prenotazione = riga
++        g = riserva.ultimo_giorno + timedelta(days=1)
++        riserva.stato = StatoRiserva.SCADUTA
++        prenotazione.stato = StatoPrenotazione.SCADUTA
++        prenotazione.data_chiusura = g
++        session.flush()
++        assegna_copia_libera(session, session.get_one(Copia, riserva.copia_id), g)
++
++
++def _riserva_attiva(session: Session, condizione) -> Riserva | None:
++    return session.scalars(
++        select(Riserva).where(condizione, Riserva.stato == StatoRiserva.ATTIVA)
++    ).one_or_none()
++
++
++def _riserva(
++    session: Session,
++    prenotazione: Prenotazione,
++    copia_id: int,
++    data_assegnazione: date,
++    ultimo_giorno: date,
++) -> Riserva:
++    # L'eventuale riserva precedente deve essere già salvata come chiusa: nel
++    # flush gli INSERT precedono gli UPDATE e violerebbero gli indici univoci.
++    riserva = Riserva(
++        prenotazione_id=prenotazione.id,
++        copia_id=copia_id,
++        data_assegnazione=data_assegnazione,
++        ultimo_giorno=ultimo_giorno,
++        stato=StatoRiserva.ATTIVA,
++    )
++    session.add(riserva)
++    prenotazione.stato = StatoPrenotazione.RISERVATA
++    session.flush()
++    return riserva
+diff --git a/tests/test_task_006.py b/tests/test_task_006.py
+new file mode 100644
+index 0000000..82db735
+--- /dev/null
++++ b/tests/test_task_006.py
+@@ -0,0 +1,440 @@
++"""Test di accettazione del task-006.
++
++Gli invarianti 1, 2, 3 e 6 di §3.4 sono verificati dopo ogni operazione del
++motore: le funzioni `assegna`, `chiudi`, `ritira` e `allinea_al` li controllano.
++"""
++
++from collections import Counter
++from datetime import UTC, date, datetime, timedelta
++from itertools import count
++
++import pytest
++from fastapi import APIRouter
++from fastapi.testclient import TestClient
++from sqlalchemy import select
++from sqlalchemy.orm import Session
++
++from app.clock import FakeClock
++from app.db import create_db_engine, init_schema
++from app.domain.coda import posizione_in_coda
++from app.domain.copie import StatoCopia, stato_copia
++from app.domain.errors import Conflitto
++from app.domain.idoneita import idoneita
++from app.main import create_app
++from app.models import (
++    Attrezzatura,
++    Copia,
++    PeriodoServizio,
++    Persona,
++    Prenotazione,
++    Prestito,
++    Riserva,
++)
++from app.services import riserve
++from app.services.riserve import EffettoRitiro, EsitoRitiro
++from app.uow import UnitaDiLavoro
++
++_progressivo = count(1)
++
++
++def marzo(giorno):
++    return date(2026, 3, giorno)
++
++
++@pytest.fixture
++def engine(tmp_path):
++    engine = create_db_engine(tmp_path / "app.db")
++    init_schema(engine)
++    yield engine
++    engine.dispose()
++
++
++@pytest.fixture
++def session(engine):
++    with Session(engine) as session:
++        yield session
++
++
++def salva(session, entita):
++    session.add(entita)
++    session.flush()
++    return entita
++
++
++def attrezzatura(session):
++    n = next(_progressivo)
++    return salva(session, Attrezzatura(codice=f"ATT-{n}", nome="Proiettore")).id
++
++
++def persona(session):
++    n = next(_progressivo)
++    return salva(
++        session, Persona(nome="Anna", cognome="Verdi", email=f"p{n}@example.org")
++    ).id
++
++
++def copia(session, attrezzatura_id):
++    esemplare = salva(
++        session,
++        Copia(
++            attrezzatura_id=attrezzatura_id,
++            codice_inventario=f"INV-{next(_progressivo)}",
++        ),
++    )
++    salva(session, PeriodoServizio(copia_id=esemplare.id, data_inizio=marzo(1)))
++    return esemplare
++
++
++def prenotazione(session, attrezzatura_id, ora=9, persona_id=None):
++    return salva(
++        session,
++        Prenotazione(
++            persona_id=persona_id or persona(session),
++            attrezzatura_id=attrezzatura_id,
++            stato="IN_ATTESA",
++            creata_il=datetime(2026, 3, 1, ora, tzinfo=UTC),
++        ),
++    )
++
++
++def presta(session, esemplare, persona_id, giorno):
++    return salva(
++        session,
++        Prestito(
++            persona_id=persona_id,
++            copia_id=esemplare.id,
++            data_inizio=giorno,
++            scadenza=giorno + timedelta(days=14),
++        ),
++    )
++
++
++def chiudi_periodo(session, esemplare, giorno):
++    periodo = session.scalars(
++        select(PeriodoServizio).where(
++            PeriodoServizio.copia_id == esemplare.id,
++            PeriodoServizio.data_fine.is_(None),
++        )
++    ).one()
++    periodo.data_fine = giorno
++    periodo.motivo_fine = "RITIRATA"
++    session.flush()
++
++
++def verifica_invarianti(session):
++    session.flush()
++    attive = session.scalars(select(Riserva).where(Riserva.stato == "ATTIVA")).all()
++    prestate = session.scalars(
++        select(Prestito.copia_id).where(Prestito.data_restituzione.is_(None))
++    ).all()
++    in_servizio = set(
++        session.scalars(
++            select(PeriodoServizio.copia_id).where(PeriodoServizio.data_fine.is_(None))
++        )
++    )
++    prenotazioni = session.scalars(select(Prenotazione)).all()
++
++    # 1: per copia al massimo un prestito attivo o una riserva attiva.
++    occupazioni = Counter([*prestate, *(r.copia_id for r in attive)])
++    assert all(n == 1 for n in occupazioni.values()), "invariante 1"
++    # 2: RISERVATA se e solo se ha una riserva attiva.
++    assert sorted(p.id for p in prenotazioni if p.stato == "RISERVATA") == sorted(
++        r.prenotazione_id for r in attive
++    ), "invariante 2"
++    # 3: niente copie disponibili insieme a prenotazioni in attesa.
++    con_disponibili = {
++        c.attrezzatura_id
++        for c in session.scalars(select(Copia))
++        if stato_copia(session, c.id) == StatoCopia.DISPONIBILE
++    }
++    in_attesa = {p.attrezzatura_id for p in prenotazioni if p.stato == "IN_ATTESA"}
++    assert not con_disponibili & in_attesa, "invariante 3"
++    # 6: una copia riservata è in servizio.
++    assert {r.copia_id for r in attive} <= in_servizio, "invariante 6"
++
++
++def assegna(session, esemplare, g):
++    riserva = riserve.assegna_copia_libera(session, esemplare, g)
++    verifica_invarianti(session)
++    return riserva
++
++
++def chiudi(session, voce, esito, oggi, copia_prestata=None):
++    successiva = riserve.chiudi_prenotazione(session, voce, esito, oggi, copia_prestata)
++    verifica_invarianti(session)
++    return successiva
++
++
++def ritira(session, esemplare, giorno):
++    chiudi_periodo(session, esemplare, giorno)
++    effetto = riserve.ritira_copia_riservata(session, esemplare)
++    verifica_invarianti(session)
++    return effetto
++
++
++def allinea_al(session, oggi):
++    riserve.allinea(session, oggi)
++    verifica_invarianti(session)
++
++
++def storico(session):
++    """Riserve in ordine di creazione: (prenotazione, copia, G, ultimo, stato)."""
++    return [
++        (r.prenotazione_id, r.copia_id, r.data_assegnazione, r.ultimo_giorno, r.stato)
++        for r in session.scalars(select(Riserva).order_by(Riserva.id))
++    ]
++
++
++def fotografia(session):
++    return (
++        storico(session),
++        [
++            (p.id, p.stato, p.data_chiusura)
++            for p in session.scalars(select(Prenotazione).order_by(Prenotazione.id))
++        ],
++    )
++
++
++def test_esempio_4_5_con_sistema_fermo_fino_al_20(session):
++    base = attrezzatura(session)
++    unica = copia(session, base)
++    p1, p2, p3 = (prenotazione(session, base, ora) for ora in (8, 9, 10))
++    assegna(session, unica, marzo(10))
++
++    allinea_al(session, marzo(20))
++
++    assert storico(session) == [
++        (p1.id, unica.id, marzo(10), marzo(12), "SCADUTA"),
++        (p2.id, unica.id, marzo(13), marzo(15), "SCADUTA"),
++        (p3.id, unica.id, marzo(16), marzo(18), "SCADUTA"),
++    ]
++    assert [(p.stato, p.data_chiusura) for p in (p1, p2, p3)] == [
++        ("SCADUTA", marzo(13)),
++        ("SCADUTA", marzo(16)),
++        ("SCADUTA", marzo(19)),
++    ]
++    assert stato_copia(session, unica.id) == StatoCopia.DISPONIBILE
++
++
++def test_riserva_valida_il_12_e_scaduta_il_13(session):
++    base = attrezzatura(session)
++    unica = copia(session, base)
++    voce = prenotazione(session, base)
++    riserva = assegna(session, unica, marzo(10))
++    assert riserva.ultimo_giorno == marzo(12)
++
++    allinea_al(session, marzo(12))
++
++    assert (riserva.stato, voce.stato, voce.data_chiusura) == (
++        "ATTIVA",
++        "RISERVATA",
++        None,
++    )
++
++    allinea_al(session, marzo(13))
++
++    assert (riserva.stato, voce.stato, voce.data_chiusura) == (
++        "SCADUTA",
++        "SCADUTA",
++        marzo(13),
++    )
++
++
++def test_la_seconda_esecuzione_di_allinea_non_cambia_nulla(session):
++    base = attrezzatura(session)
++    for ora in range(8, 14):
++        prenotazione(session, base, ora)
++    for _ in range(2):
++        assegna(session, copia(session, base), marzo(10))
++    # Il 17 la coda ha già scorso, ma restano riserve attive.
++    allinea_al(session, marzo(17))
++    prima = fotografia(session)
++
++    allinea_al(session, marzo(17))
++
++    assert fotografia(session) == prima
++    assert [riga[-1] for riga in prima[0]].count("ATTIVA") == 2
++
++
++def test_a_parita_di_scadenza_precede_la_prenotazione_piu_vecchia(session):
++    base = attrezzatura(session)
++    p2 = prenotazione(session, base, ora=9)
++    copia_p2 = copia(session, base)
++    assegna(session, copia_p2, marzo(10))
++    p1 = prenotazione(session, base, ora=8)
++    copia_p1 = copia(session, base)
++    assegna(session, copia_p1, marzo(10))
++    p3, p4 = prenotazione(session, base, 10), prenotazione(session, base, 11)
++
++    allinea_al(session, marzo(13))
++
++    assert (p1.stato, p2.stato) == ("SCADUTA", "SCADUTA")
++    assert storico(session)[2:] == [
++        (p3.id, copia_p1.id, marzo(13), marzo(15), "ATTIVA"),
++        (p4.id, copia_p2.id, marzo(13), marzo(15), "ATTIVA"),
++    ]
++
++
++def test_la_copia_e_riservata_anche_a_una_persona_non_idonea(session):
++    base = attrezzatura(session)
++    titolare = persona(session)
++    # Prestito scaduto il 15/03: la persona non è idonea.
++    presta(session, copia(session, attrezzatura(session)), titolare, marzo(1))
++    prima = prenotazione(session, base, 8, persona_id=titolare)
++    prenotazione(session, base, 9)
++    assert not idoneita(session, session.get_one(Persona, titolare), marzo(20)).idonea
++
++    riserva = assegna(session, copia(session, base), marzo(20))
++
++    assert riserva.prenotazione_id == prima.id
++
++
++def test_ritiro_con_altra_copia_disponibile_conserva_le_date(session):
++    base = attrezzatura(session)
++    ritirata = copia(session, base)
++    voce = prenotazione(session, base)
++    assegna(session, ritirata, marzo(10))
++    altra = copia(session, base)
++
++    effetto = ritira(session, ritirata, marzo(11))
++
++    assert effetto == EffettoRitiro(voce.id, EsitoRitiro.RIASSEGNATA, altra.id)
++    assert voce.stato == "RISERVATA"
++    assert storico(session) == [
++        (voce.id, ritirata.id, marzo(10), marzo(12), "SOSTITUITA"),
++        (voce.id, altra.id, marzo(10), marzo(12), "ATTIVA"),
++    ]
++
++
++def test_ritiro_senza_sostituta_conserva_il_posto_in_coda(session):
++    base = attrezzatura(session)
++    unica = copia(session, base)
++    prima = prenotazione(session, base, ora=8)
++    dopo = prenotazione(session, base, ora=9)
++    assegna(session, unica, marzo(10))
++    creata_il = prima.creata_il
++
++    effetto = ritira(session, unica, marzo(11))
++
++    assert effetto == EffettoRitiro(prima.id, EsitoRitiro.TORNATA_IN_ATTESA, None)
++    assert (prima.stato, prima.data_chiusura, prima.creata_il) == (
++        "IN_ATTESA",
++        None,
++        creata_il,
++    )
++    assert [posizione_in_coda(session, p.id) for p in (prima, dopo)] == [1, 2]
++    assert storico(session) == [
++        (prima.id, unica.id, marzo(10), marzo(12), "SOSTITUITA")
++    ]
++    # Alla successiva assegnazione G è la nuova data.
++    nuova = assegna(session, copia(session, base), marzo(20))
++    assert (nuova.prenotazione_id, nuova.data_assegnazione, nuova.ultimo_giorno) == (
++        prima.id,
++        marzo(20),
++        marzo(22),
++    )
++
++
++def test_ritiro_di_una_copia_non_riservata(session):
++    libera = copia(session, attrezzatura(session))
++
++    assert ritira(session, libera, marzo(11)) is None
++
++
++def test_non_si_assegna_una_copia_occupata_o_fuori_servizio(session):
++    base = attrezzatura(session)
++    prestata, ritirata = copia(session, base), copia(session, base)
++    presta(session, prestata, persona(session), marzo(5))
++    chiudi_periodo(session, ritirata, marzo(5))
++    prenotazione(session, base)
++
++    assert assegna(session, prestata, marzo(10)) is None
++    assert assegna(session, ritirata, marzo(10)) is None
++    assert storico(session) == []
++
++
++def test_annullamento_assegna_la_copia_al_successivo_con_g_oggi(session):
++    base = attrezzatura(session)
++    unica = copia(session, base)
++    p1, p2 = prenotazione(session, base, 8), prenotazione(session, base, 9)
++    assegna(session, unica, marzo(10))
++
++    successiva = chiudi(session, p1, "ANNULLATA", marzo(11))
++
++    assert (p1.stato, p1.data_chiusura) == ("ANNULLATA", marzo(11))
++    assert successiva.prenotazione_id == p2.id
++    assert storico(session) == [
++        (p1.id, unica.id, marzo(10), marzo(12), "ANNULLATA"),
++        (p2.id, unica.id, marzo(11), marzo(13), "ATTIVA"),
++    ]
++    assert chiudi(session, p2, "ANNULLATA", marzo(12)) is None
++    assert stato_copia(session, unica.id) == StatoCopia.DISPONIBILE
++
++
++def test_prestito_della_copia_riservata_evade_la_riserva(session):
++    base = attrezzatura(session)
++    unica = copia(session, base)
++    p1, p2 = prenotazione(session, base, 8), prenotazione(session, base, 9)
++    riserva = assegna(session, unica, marzo(10))
++    presta(session, unica, p1.persona_id, marzo(11))  # precede la chiusura (§4.2)
++
++    assert chiudi(session, p1, "EVASA", marzo(11), unica) is None
++
++    assert (p1.stato, p1.data_chiusura, riserva.stato) == ("EVASA", marzo(11), "EVASA")
++    assert p2.stato == "IN_ATTESA"
++
++
++def test_prestito_di_un_altra_copia_libera_quella_riservata(session):
++    base = attrezzatura(session)
++    riservata = copia(session, base)
++    voce = prenotazione(session, base)
++    assegna(session, riservata, marzo(10))
++    altra = copia(session, base)
++    presta(session, altra, voce.persona_id, marzo(11))
++
++    assert chiudi(session, voce, "EVASA", marzo(11), altra) is None
++
++    assert (voce.stato, voce.data_chiusura) == ("EVASA", marzo(11))
++    assert storico(session) == [
++        (voce.id, riservata.id, marzo(10), marzo(12), "SOSTITUITA")
++    ]
++    assert stato_copia(session, riservata.id) == StatoCopia.DISPONIBILE
++
++
++router = APIRouter(prefix="/api/prova")
++
++
++@router.post("/annulla/{prenotazione_id}")
++def annulla(prenotazione_id: int, session: UnitaDiLavoro):
++    voce = session.get_one(Prenotazione, prenotazione_id)
++    if voce.stato not in ("IN_ATTESA", "RISERVATA"):
++        raise Conflitto("PRENOTAZIONE_NON_APERTA", "La prenotazione non è aperta.")
++    riserve.chiudi_prenotazione(session, voce, "ANNULLATA", marzo(13))
++
++
++def test_un_rifiuto_dopo_la_scadenza_lascia_salvato_l_allineamento(
++    monkeypatch, credenziali, tmp_path
++):
++    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "app.db"))
++    app = create_app(clock=FakeClock(datetime(2026, 3, 13, 12, tzinfo=UTC)))
++    app.include_router(router)
++
++    with TestClient(app) as client:
++        with Session(app.state.engine) as session, session.begin():
++            base = attrezzatura(session)
++            unica = copia(session, base)
++            p1, p2 = prenotazione(session, base, 8), prenotazione(session, base, 9)
++            assegna(session, unica, marzo(10))
++            ids = (p1.id, p2.id, unica.id)
++
++        risposta = client.post(f"/api/prova/annulla/{ids[0]}")
++
++        assert risposta.status_code == 409
++        assert risposta.json()["error"]["code"] == "PRENOTAZIONE_NON_APERTA"
++        with Session(app.state.engine) as session:
++            assert storico(session) == [
++                (ids[0], ids[2], marzo(10), marzo(12), "SCADUTA"),
++                (ids[1], ids[2], marzo(13), marzo(15), "ATTIVA"),
++            ]
++            assert session.get_one(Prenotazione, ids[0]).data_chiusura == marzo(13)
++            verifica_invarianti(session)

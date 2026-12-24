@@ -1,0 +1,696 @@
+diff --git a/app/errors.py b/app/errors.py
+index b8b1e0d..4e68c18 100644
+--- a/app/errors.py
++++ b/app/errors.py
+@@ -19,6 +19,18 @@ class DatabaseOccupato(Exception):
+     """Il lock sul database non è stato ottenuto in tempo."""
+ 
+ 
++class FileTroppoGrande(Exception):
++    """Il file caricato supera la dimensione massima."""
++
++
++class TipoNonSupportato(Exception):
++    """Il `Content-Type` della richiesta non è quello atteso."""
++
++    def __init__(self, message: str) -> None:
++        super().__init__(message)
++        self.message = message
++
++
+ # `{...}` è sostituito con i valori del contesto dell'errore Pydantic.
+ _MOTIVI = {
+     "missing": "Campo obbligatorio mancante",
+@@ -61,6 +73,8 @@ def register_error_handlers(app: FastAPI) -> None:
+     app.add_exception_handler(RequestValidationError, _errore_validazione)
+     app.add_exception_handler(DatabaseOccupato, _database_occupato)
+     app.add_exception_handler(HTTPException, _errore_http)
++    app.add_exception_handler(FileTroppoGrande, _file_troppo_grande)
++    app.add_exception_handler(TipoNonSupportato, _tipo_non_supportato)
+     app.add_exception_handler(CredenzialiNonValide, _credenziali_non_valide)
+     app.add_exception_handler(TroppiTentativi, _troppi_tentativi)
+     # Starlette risponde con questo gestore e poi rilancia: la traccia va nei log.
+@@ -96,10 +110,10 @@ async def _errore_dominio(_request: Request, errore: ErroreDominio) -> JSONRespo
+ async def _errore_validazione(
+     _request: Request, errore: RequestValidationError
+ ) -> JSONResponse:
+-    return _validazione([_dettaglio(voce) for voce in errore.errors()])
++    return _validazione([dettaglio_validazione(voce) for voce in errore.errors()])
+ 
+ 
+-def _dettaglio(voce: dict) -> dict[str, str]:
++def dettaglio_validazione(voce: dict) -> dict[str, str]:
+     origine, *percorso = voce["loc"]
+     # Per il JSON malformato il percorso è la posizione del carattere, non un campo.
+     if voce["type"] == "json_invalid":
+@@ -115,6 +129,18 @@ async def _database_occupato(_request: Request, _errore: DatabaseOccupato) -> JS
+     )
+ 
+ 
++async def _file_troppo_grande(
++    _request: Request, _errore: FileTroppoGrande
++) -> JSONResponse:
++    return risposta_errore(413, "FILE_TROPPO_GRANDE", "Il file supera i 5 MB.")
++
++
++async def _tipo_non_supportato(
++    _request: Request, errore: TipoNonSupportato
++) -> JSONResponse:
++    return risposta_errore(415, "TIPO_NON_SUPPORTATO", errore.message)
++
++
+ async def _credenziali_non_valide(
+     _request: Request, _errore: CredenzialiNonValide
+ ) -> JSONResponse:
+diff --git a/app/main.py b/app/main.py
+index 1eb9d52..b5a367c 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -18,6 +18,7 @@ from app.routers import (
+     attrezzature,
+     auth,
+     copie,
++    importazioni,
+     persone,
+     prenotazioni,
+     prestiti,
+@@ -73,6 +74,7 @@ def create_app(settings: Settings | None = None, clock: Clock | None = None) ->
+     app.include_router(copie.router)
+     app.include_router(prestiti.router)
+     app.include_router(prenotazioni.router)
++    app.include_router(importazioni.router)
+     app.include_router(report.router)
+     app.add_api_route("/login", _pagina_login, methods=["GET", "HEAD"])
+     app.mount("/static", StaticFiles(directory=_STATIC), name="static")
+diff --git a/app/routers/importazioni.py b/app/routers/importazioni.py
+new file mode 100644
+index 0000000..7ad900a
+--- /dev/null
++++ b/app/routers/importazioni.py
+@@ -0,0 +1,73 @@
++"""Endpoint di importazione del catalogo (specifica §2.5)."""
++
++from typing import Annotated
++
++from fastapi import APIRouter, Depends, Request
++from fastapi.exceptions import RequestValidationError
++from pydantic import BaseModel
++from starlette.datastructures import UploadFile
++
++from app.errors import FileTroppoGrande, TipoNonSupportato
++from app.services import importazione
++from app.uow import UnitaDiLavoro
++
++DIMENSIONE_MASSIMA = 5 * 1024 * 1024
++# Margine per delimitatori e intestazioni delle parti, oltre al file.
++_CORPO_MASSIMO = DIMENSIONE_MASSIMA + 64 * 1024
++
++
++async def _file_caricato(request: Request) -> bytes:
++    """Contenuto del campo `file`; non accetta corpi oltre il limite."""
++    tipo = request.headers.get("content-type", "").split(";")[0]
++    if tipo.strip().lower() != "multipart/form-data":
++        raise TipoNonSupportato("È accettato solo multipart/form-data.")
++
++    letti = 0
++
++    async def receive_limitato():
++        # Si interrompe la lettura appena il corpo eccede, senza salvarlo tutto.
++        nonlocal letti
++        messaggio = await request.receive()
++        letti += len(messaggio.get("body", b""))
++        if letti > _CORPO_MASSIMO:
++            raise FileTroppoGrande
++        return messaggio
++
++    async with Request(request.scope, receive_limitato).form() as form:
++        extra = [nome for nome in form if nome != "file"]
++        if extra:
++            raise _non_valido("extra_forbidden", extra[0])
++        if len(form.getlist("file")) > 1:
++            # Meglio rifiutare che importarne uno solo in silenzio.
++            raise _non_valido("extra_forbidden", "file")
++        file = form.get("file")
++        if not isinstance(file, UploadFile):
++            # Assente, oppure inviato come testo senza nome di file.
++            raise _non_valido("missing", "file")
++        if file.size > DIMENSIONE_MASSIMA:
++            raise FileTroppoGrande
++        return await file.read()
++
++
++def _non_valido(tipo: str, campo: str) -> RequestValidationError:
++    return RequestValidationError([{"type": tipo, "loc": ("body", campo)}])
++
++
++class Esito(BaseModel):
++    attrezzature_create: int
++    copie_create: int
++    riserve_assegnate: int
++
++
++router = APIRouter()
++
++
++@router.post("/api/importazioni/catalogo", response_model=Esito)
++def importa_catalogo(
++    # Prima di `session`: il file è ricevuto senza tenere il lock sul database.
++    contenuto: Annotated[bytes, Depends(_file_caricato)],
++    request: Request,
++    session: UnitaDiLavoro,
++):
++    oggi = request.app.state.clock.oggi()
++    return importazione.importa(session, contenuto, oggi)
+diff --git a/app/services/importazione.py b/app/services/importazione.py
+new file mode 100644
+index 0000000..7f341d0
+--- /dev/null
++++ b/app/services/importazione.py
+@@ -0,0 +1,258 @@
++"""Servizio Importazione: catalogo da CSV (specifica §2.5, §4.7, BR-30..BR-33).
++
++Ogni funzione lavora nella transazione del chiamante e non fa commit. `oggi`
++viene sempre dal Clock del chiamante.
++"""
++
++import csv
++import io
++from dataclasses import dataclass, field
++from datetime import date
++
++from pydantic import ValidationError
++from sqlalchemy import select
++from sqlalchemy.orm import Session
++
++from app.domain.errors import RegolaViolata
++from app.errors import dettaglio_validazione
++from app.models import (
++    Attrezzatura,
++    Copia,
++    PeriodoServizio,
++    Prenotazione,
++    StatoPrenotazione,
++)
++from app.schemas import DatiAttrezzatura, DatiCopia
++from app.services.riserve import assegna_copia_libera
++
++INTESTAZIONE = ["codice_attrezzatura", "nome", "descrizione", "codice_inventario"]
++MASSIMO_RIGHE = 5000
++
++# Il limite predefinito (131.072 caratteri) fermerebbe la lettura di un CSV ben
++# formato, nascondendo gli errori successivi. Il file è già limitato a 5 MB.
++csv.field_size_limit(2**31 - 1)
++
++
++@dataclass
++class _Riga:
++    """Valori di un record; mancano quelli non validi."""
++
++    numero: int
++    valori: dict[str, str | None] = field(default_factory=dict)
++
++
++def importa(session: Session, contenuto: bytes, oggi: date) -> dict:
++    """Importa tutto il file oppure, con almeno un errore, nulla (BR-33)."""
++    record, errore_formato = _leggi(contenuto)
++    errori: list[dict] = []
++    righe = [_valida(numero, campi, errori) for numero, campi in enumerate(record, 2)]
++    esistenti = _attrezzature_esistenti(session, righe)
++    _verifica_attrezzature_nuove(righe, esistenti, errori)
++    _verifica_codici_inventario(session, righe, errori)
++    # L'ordinamento è stabile: nella stessa riga resta l'ordine di rilevamento.
++    errori.sort(key=lambda errore: errore["riga"])
++    if errore_formato:
++        errori.append(errore_formato)
++    if errori:
++        raise _non_valido(errori)
++    return _scrivi(session, righe, esistenti, oggi)
++
++
++def _leggi(contenuto: bytes) -> tuple[list[list[str]], dict | None]:
++    """Record di dati e l'eventuale errore di sintassi che ha fermato la lettura."""
++    try:
++        testo = contenuto.decode("utf-8-sig")
++    except UnicodeDecodeError as errore:
++        raise _non_valido(
++            [_errore(1, "file", "Il file non è codificato in UTF-8")]
++        ) from errore
++
++    record: list[list[str]] = []
++    errore_formato = None
++    try:
++        for campi in csv.reader(io.StringIO(testo, newline=""), strict=True):
++            record.append(campi)
++    except csv.Error:
++        errore_formato = _errore(len(record) + 1, "riga", "Formato CSV non valido")
++    else:
++        while record and not any(campo.strip() for campo in record[-1]):
++            record.pop()
++
++    if not record and errore_formato:
++        raise _non_valido([errore_formato])
++    if not record or record[0] != INTESTAZIONE:
++        attesa = ",".join(INTESTAZIONE)
++        raise _non_valido(
++            [_errore(1, "intestazione", f"L'intestazione deve essere: {attesa}")]
++        )
++    if len(record) - 1 > MASSIMO_RIGHE:
++        motivo = f"Il file supera il limite di {MASSIMO_RIGHE} righe di dati"
++        raise _non_valido([_errore(MASSIMO_RIGHE + 2, "file", motivo)])
++    return record[1:], errore_formato
++
++
++def _valida(numero: int, campi: list[str], errori: list[dict]) -> _Riga:
++    """Applica al record le validazioni delle API (BR-31)."""
++    riga = _Riga(numero)
++    if len(campi) != len(INTESTAZIONE):
++        motivo = f"Numero di campi errato: {len(campi)} invece di {len(INTESTAZIONE)}"
++        errori.append(_errore(numero, "riga", motivo))
++        return riga
++
++    codice, nome, descrizione, codice_inventario = campi
++    # Un valore vuoto equivale a un campo assente: "Campo obbligatorio mancante".
++    for schema, dati, colonne in (
++        (
++            DatiAttrezzatura,
++            {"codice": codice, "nome": nome, "descrizione": descrizione},
++            {"codice": "codice_attrezzatura"},
++        ),
++        (DatiCopia, {"codice_inventario": codice_inventario}, {}),
++    ):
++        presenti = {chiave: valore for chiave, valore in dati.items() if valore.strip()}
++        non_validi = set()
++        try:
++            validati = schema(**presenti).model_dump()
++        except ValidationError as errore:
++            for voce in errore.errors():
++                dettaglio = dettaglio_validazione(voce)
++                non_validi.add(dettaglio["campo"])
++                colonna = colonne.get(dettaglio["campo"], dettaglio["campo"])
++                errori.append(_errore(numero, colonna, dettaglio["motivo"]))
++            # I campi senza errori servono ancora ai controlli tra righe.
++            validati = {
++                chiave: valore.strip() or None
++                for chiave, valore in dati.items()
++                if chiave not in non_validi
++            }
++        riga.valori |= {colonne.get(c, c): v for c, v in validati.items()}
++    return riga
++
++
++def _attrezzature_esistenti(session: Session, righe: list[_Riga]) -> dict[str, int]:
++    """Id delle attrezzature già in catalogo tra quelle citate, per codice casefold."""
++    codici = {
++        riga.valori["codice_attrezzatura"].casefold()
++        for riga in righe
++        if "codice_attrezzatura" in riga.valori
++    }
++    query = select(Attrezzatura.codice_norm, Attrezzatura.id).where(
++        Attrezzatura.codice_norm.in_(codici)
++    )
++    return dict(session.execute(query).all())
++
++
++def _verifica_attrezzature_nuove(
++    righe: list[_Riga], esistenti: dict[str, int], errori: list[dict]
++) -> None:
++    """Un codice nuovo su più righe ha sempre lo stesso nome e descrizione (BR-32)."""
++    primi: dict[tuple[str, str], tuple[str | None, int]] = {}
++    for riga in righe:
++        if "codice_attrezzatura" not in riga.valori:
++            continue
++        codice = riga.valori["codice_attrezzatura"].casefold()
++        if codice in esistenti:
++            continue
++        for campo in ("nome", "descrizione"):
++            if campo not in riga.valori:
++                continue
++            valore, numero = primi.setdefault(
++                (codice, campo), (riga.valori[campo], riga.numero)
++            )
++            if riga.valori[campo] != valore:
++                motivo = (
++                    "Valore diverso da quello dello stesso codice attrezzatura "
++                    f"(riga {numero})"
++                )
++                errori.append(_errore(riga.numero, campo, motivo))
++
++
++def _verifica_codici_inventario(
++    session: Session, righe: list[_Riga], errori: list[dict]
++) -> None:
++    """Segnala i codici inventario ripetuti nel file o già in catalogo."""
++    codici = [
++        (riga.numero, riga.valori["codice_inventario"].casefold())
++        for riga in righe
++        if "codice_inventario" in riga.valori
++    ]
++    query = select(Copia.codice_inventario_norm).where(
++        Copia.codice_inventario_norm.in_([codice for _, codice in codici])
++    )
++    in_catalogo = set(session.scalars(query))
++    nel_file: dict[str, int] = {}
++    for numero, codice in codici:
++        primo = nel_file.setdefault(codice, numero)
++        if primo != numero:
++            motivo = f"Codice inventario ripetuto nel file (riga {primo})"
++        elif codice in in_catalogo:
++            motivo = "Codice inventario già presente in catalogo"
++        else:
++            continue
++        errori.append(_errore(numero, "codice_inventario", motivo))
++
++
++def _scrivi(
++    session: Session, righe: list[_Riga], esistenti: dict[str, int], oggi: date
++) -> dict:
++    """Crea attrezzature, copie e periodi, poi assegna le riserve in ordine di riga."""
++    nuove: dict[str, Attrezzatura] = {}
++    for riga in righe:
++        codice = riga.valori["codice_attrezzatura"]
++        chiave = codice.casefold()
++        if chiave not in esistenti and chiave not in nuove:
++            nuove[chiave] = Attrezzatura(
++                codice=codice,
++                nome=riga.valori["nome"],
++                descrizione=riga.valori["descrizione"],
++            )
++    session.add_all(nuove.values())
++    session.flush()
++    ids = esistenti | {chiave: a.id for chiave, a in nuove.items()}
++
++    copie = [
++        Copia(
++            attrezzatura_id=ids[riga.valori["codice_attrezzatura"].casefold()],
++            codice_inventario=riga.valori["codice_inventario"],
++        )
++        for riga in righe
++    ]
++    session.add_all(copie)
++    session.flush()
++    session.add_all(
++        PeriodoServizio(copia_id=copia.id, data_inizio=oggi) for copia in copie
++    )
++    session.flush()
++
++    return {
++        "attrezzature_create": len(nuove),
++        "copie_create": len(copie),
++        "riserve_assegnate": _assegna_riserve(session, copie, oggi),
++    }
++
++
++def _assegna_riserve(session: Session, copie: list[Copia], oggi: date) -> int:
++    # Solo le attrezzature con una coda: evita due query per ogni copia (BR-52).
++    query = select(Prenotazione.attrezzatura_id).where(
++        Prenotazione.stato == StatoPrenotazione.IN_ATTESA
++    )
++    con_coda = set(session.scalars(query))
++    assegnate = 0
++    for copia in copie:
++        if copia.attrezzatura_id not in con_coda:
++            continue
++        if assegna_copia_libera(session, copia, oggi) is None:
++            con_coda.remove(copia.attrezzatura_id)  # coda esaurita
++        else:
++            assegnate += 1
++    return assegnate
++
++
++def _errore(riga: int, campo: str, motivo: str) -> dict:
++    return {"riga": riga, "campo": campo, "motivo": motivo}
++
++
++def _non_valido(errori: list[dict]) -> RegolaViolata:
++    return RegolaViolata(
++        "CSV_NON_VALIDO", "Importazione annullata: il file contiene errori.", errori
++    )
+diff --git a/tests/test_task_016.py b/tests/test_task_016.py
+new file mode 100644
+index 0000000..3242d43
+--- /dev/null
++++ b/tests/test_task_016.py
+@@ -0,0 +1,263 @@
++"""Test di accettazione del task-016: importazione del catalogo da CSV (§2.5)."""
++
++import time
++from datetime import UTC, date, datetime
++
++import pytest
++from sqlalchemy import func, select
++from sqlalchemy.orm import Session
++
++from app.models import (
++    Attrezzatura,
++    Copia,
++    PeriodoServizio,
++    Persona,
++    Prenotazione,
++    Riserva,
++    StatoPrenotazione,
++)
++
++URL = "/api/importazioni/catalogo"
++INTESTAZIONE = "codice_attrezzatura,nome,descrizione,codice_inventario\r\n"
++OGGI = date(2026, 12, 24)
++MB = 1024 * 1024
++
++
++@pytest.fixture
++def client(client_autenticato):
++    return client_autenticato
++
++
++def carica(client, contenuto):
++    if isinstance(contenuto, str):
++        contenuto = contenuto.encode()
++    return client.post(URL, files={"file": ("catalogo.csv", contenuto, "text/csv")})
++
++
++def importato(client, contenuto):
++    risposta = carica(client, contenuto)
++    assert risposta.status_code == 200, risposta.text
++    return risposta.json()
++
++
++def esito(attrezzature, copie, riserve=0):
++    return {
++        "attrezzature_create": attrezzature,
++        "copie_create": copie,
++        "riserve_assegnate": riserve,
++    }
++
++
++def errore(risposta, status, code):
++    assert risposta.status_code == status, risposta.text
++    assert risposta.json()["error"]["code"] == code
++    return risposta.json()["error"].get("details", [])
++
++
++def errori_csv(client, contenuto):
++    dettagli = errore(carica(client, contenuto), 422, "CSV_NON_VALIDO")
++    return [(d["riga"], d["campo"]) for d in dettagli]
++
++
++def salva(app, oggetto):
++    with Session(app.state.engine) as session, session.begin():
++        session.add(oggetto)
++        session.flush()
++        return oggetto.id
++
++
++def tutti(app, modello):
++    with Session(app.state.engine, expire_on_commit=False) as session:
++        return list(session.scalars(select(modello).order_by(modello.id)))
++
++
++def conta(app, modello):
++    with Session(app.state.engine) as session:
++        return session.scalar(select(func.count()).select_from(modello))
++
++
++def test_esempio_della_specifica(app, client):
++    riga = 'TAB-01,Tablet,"Schermo 10"", Wi-Fi",'
++    csv = INTESTAZIONE + riga + "INV-0100\r\n" + riga + "INV-0101\r\n"
++
++    assert importato(client, csv) == esito(1, 2)
++
++    [attrezzatura] = tutti(app, Attrezzatura)
++    assert attrezzatura.descrizione == 'Schermo 10", Wi-Fi'
++    assert [c.codice_inventario for c in tutti(app, Copia)] == ["INV-0100", "INV-0101"]
++    assert [p.data_inizio for p in tutti(app, PeriodoServizio)] == [OGGI, OGGI]
++
++
++def test_bom_multilinea_righe_finali_vuote_e_descrizione_vuota(app, client):
++    csv = (
++        "\ufeff" + INTESTAZIONE
++        + 'A,"Kit ""pro""","prima riga\r\nseconda, riga",I-1\r\n'
++        + " B , Cavo ,, I-2 \r\n"
++        + "\r\n,,,\r\n\r\n"
++    )
++
++    assert importato(client, csv) == esito(2, 2)
++
++    primo, secondo = tutti(app, Attrezzatura)
++    assert (primo.nome, primo.descrizione) == ('Kit "pro"', "prima riga\r\nseconda, riga")
++    assert (secondo.codice, secondo.nome, secondo.descrizione) == ("B", "Cavo", None)
++
++
++def test_codice_esistente_aggiunge_copie_senza_aggiornare(app, client):
++    salva(app, Attrezzatura(codice="PRJ-01", nome="Proiettore"))
++
++    csv = INTESTAZIONE + "prj-01,Altro,x,I-1\nPRJ-01,Diverso,,I-2\n"
++    assert importato(client, csv) == esito(0, 2)
++
++    [attrezzatura] = tutti(app, Attrezzatura)
++    assert (attrezzatura.nome, attrezzatura.descrizione) == ("Proiettore", None)
++
++
++def test_piu_errori_riportati_tutti_senza_scrivere(app, client):
++    esistente = salva(app, Attrezzatura(codice="OLD", nome="Vecchia"))
++    salva(app, Copia(attrezzatura_id=esistente, codice_inventario="Già-1"))
++    csv = INTESTAZIONE + (
++        'N,Nuova,"una\nnota",I-1\n'  # 2
++        "N,Nuova,altra,i-1\n"  # 3: descrizione diversa, inventario ripetuto
++        "M,,,I-3\n"  # 4: nome mancante
++        "N,Diversa,\"una\nnota\",GIÀ-1\n"  # 5: nome diverso, già in catalogo
++        "OLD,,,\n"  # 6: nome e inventario mancanti
++        "\n"  # 7: riga vuota non finale
++        f",{'n' * 201},{'d' * 2001},{'i' * 51}\n"  # 8
++        "X,Y,Z\n"  # 9: un campo in meno
++        "Q,Valida,,I-9\n"
++    )
++
++    dettagli = errore(carica(client, csv), 422, "CSV_NON_VALIDO")
++
++    assert [(d["riga"], d["campo"]) for d in dettagli] == [
++        (3, "descrizione"),
++        (3, "codice_inventario"),
++        (4, "nome"),
++        (5, "nome"),
++        (5, "codice_inventario"),
++        (6, "nome"),
++        (6, "codice_inventario"),
++        (7, "riga"),
++        (8, "codice_attrezzatura"),
++        (8, "nome"),
++        (8, "descrizione"),
++        (8, "codice_inventario"),
++        (9, "riga"),
++    ]
++    assert dettagli[1]["motivo"] == "Codice inventario ripetuto nel file (riga 2)"
++    assert dettagli[2]["motivo"] == "Campo obbligatorio mancante"
++    assert (conta(app, Attrezzatura), conta(app, Copia)) == (1, 1)
++    assert conta(app, PeriodoServizio) == 0
++
++
++def test_virgolette_non_chiuse(app, client):
++    csv = INTESTAZIONE + 'A,,,I-1\nB,"aperta,,I-2\n'
++
++    assert errori_csv(client, csv) == [(2, "nome"), (3, "riga")]
++    assert conta(app, Copia) == 0
++
++
++def test_campo_molto_lungo_non_interrompe_la_lettura(app, client):
++    csv = INTESTAZIONE + f"A,Nome,{'d' * 200_000},I-1\nB,,,I-2\n"
++
++    assert errori_csv(client, csv) == [(2, "descrizione"), (3, "nome")]
++    assert conta(app, Copia) == 0
++
++
++@pytest.mark.parametrize(
++    "intestazione",
++    [
++        "",
++        "codice_attrezzatura,nome,codice_inventario\n",
++        "nome,codice_attrezzatura,descrizione,codice_inventario\n",
++        "Codice_attrezzatura,nome,descrizione,codice_inventario\n",
++        "codice_attrezzatura;nome;descrizione;codice_inventario\n",
++    ],
++)
++def test_intestazione_errata(app, client, intestazione):
++    assert errori_csv(client, intestazione) == [(1, "intestazione")]
++    assert conta(app, Attrezzatura) == 0
++
++
++def test_codifica_non_utf8(app, client):
++    csv = (INTESTAZIONE + "A,Unità,,I-1\n").encode("latin-1")
++
++    assert errori_csv(client, csv) == [(1, "file")]
++    assert conta(app, Attrezzatura) == 0
++
++
++def righe_valide(n):
++    return INTESTAZIONE + "".join(f"C{i % 100},Nome{i % 100},,I-{i}\n" for i in range(n))
++
++
++def test_5001_righe(app, client):
++    assert errori_csv(client, righe_valide(5001)) == [(5002, "file")]
++    assert conta(app, Copia) == 0
++
++
++def test_5000_righe_entro_30_secondi(app, client):
++    inizio = time.monotonic()
++    assert importato(client, righe_valide(5000)) == esito(100, 5000)
++    assert time.monotonic() - inizio <= 30
++
++
++@pytest.mark.parametrize("dimensione", [5 * MB + 1, 20 * MB])
++def test_file_oltre_5_mb(client, dimensione):
++    errore(carica(client, b"a" * dimensione), 413, "FILE_TROPPO_GRANDE")
++
++
++def test_file_di_5_mb_non_rifiutato_per_dimensione(client):
++    assert errori_csv(client, b"a" * (5 * MB))
++
++
++def test_richiesta_non_multipart(client):
++    for richiesta in ({"json": {}}, {"data": {"file": "x"}}, {}):
++        errore(client.post(URL, **richiesta), 415, "TIPO_NON_SUPPORTATO")
++
++
++def test_campo_file_mancante(client):
++    for parti in ({"altro": ("a.csv", b"x")}, {"file": (None, "testo")}):
++        errore(client.post(URL, files=parti), 422, "VALIDAZIONE")
++
++
++def test_piu_file_rifiutati(app, client):
++    parti = [
++        ("file", (f"{n}.csv", f"{INTESTAZIONE}{n},Nome,,I-{n}\n".encode())) for n in "AB"
++    ]
++
++    errore(client.post(URL, files=parti), 422, "VALIDAZIONE")
++    assert conta(app, Copia) == 0
++
++
++@pytest.mark.parametrize("coda", ["", "\r\n\r\n"])
++def test_sola_intestazione(client, coda):
++    assert importato(client, INTESTAZIONE + coda) == esito(0, 0)
++
++
++def test_copie_riservate_alla_coda_in_ordine_di_riga(app, client):
++    attrezzatura = salva(app, Attrezzatura(codice="PRJ", nome="Proiettore"))
++    prenotazioni = []
++    for giorno in (2, 1):  # la seconda creata è la prima in coda
++        persona = salva(
++            app,
++            Persona(nome="N", cognome="C", email=f"p{giorno}@example.org"),
++        )
++        prenotazioni.append(
++            salva(
++                app,
++                Prenotazione(
++                    persona_id=persona,
++                    attrezzatura_id=attrezzatura,
++                    creata_il=datetime(2026, 12, giorno, tzinfo=UTC),
++                    stato=StatoPrenotazione.IN_ATTESA,
++                ),
++            )
++        )
++    csv = INTESTAZIONE + "PRJ,P,,Z-9\nNEW,Nuova,,N-1\nPRJ,P,,A-1\nPRJ,P,,M-5\n"
++
++    assert importato(client, csv) == esito(1, 4, riserve=2)
++
++    copie = {c.id: c.codice_inventario for c in tutti(app, Copia)}
++    riserve = [(r.prenotazione_id, copie[r.copia_id]) for r in tutti(app, Riserva)]
++    assert riserve == [(prenotazioni[1], "Z-9"), (prenotazioni[0], "A-1")]

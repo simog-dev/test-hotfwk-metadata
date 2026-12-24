@@ -1,0 +1,609 @@
+diff --git a/app/main.py b/app/main.py
+index 1daac57..1fc55a1 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -14,7 +14,7 @@ from app.config import Settings, load_settings
+ from app.db import create_db_engine, init_schema
+ from app.errors import register_error_handlers
+ from app.protezione import Protezione
+-from app.routers import auth, copie, persone
++from app.routers import auth, copie, persone, prestiti
+ from app.services.autenticazione import Autenticazione, Sessioni
+ from app.services.riserve import allinea
+ 
+@@ -62,6 +62,7 @@ def create_app(settings: Settings | None = None, clock: Clock | None = None) ->
+     app.include_router(auth.router)
+     app.include_router(persone.router)
+     app.include_router(copie.router)
++    app.include_router(prestiti.router)
+     app.add_api_route("/login", _pagina_login, methods=["GET", "HEAD"])
+     app.mount("/static", StaticFiles(directory=_STATIC), name="static")
+     return app
+diff --git a/app/routers/prestiti.py b/app/routers/prestiti.py
+new file mode 100644
+index 0000000..ce60373
+--- /dev/null
++++ b/app/routers/prestiti.py
+@@ -0,0 +1,39 @@
++"""Endpoint dei prestiti (specifica §2.7)."""
++
++from datetime import date
++
++from fastapi import APIRouter, Request
++from pydantic import BaseModel, ConfigDict, Field
++
++from app.schemas import Schema
++from app.services import prestiti
++from app.uow import UnitaDiLavoro
++
++
++class NuovoPrestito(Schema):
++    """Le date non sono accettate in input: le calcola il server (BR-10)."""
++
++    # Oltre il massimo intero di SQLite la query fallirebbe.
++    persona_id: int = Field(strict=True, gt=0, lt=2**63)
++    copia_id: int = Field(strict=True, gt=0, lt=2**63)
++
++
++class PrestitoRegistrato(BaseModel):
++    model_config = ConfigDict(from_attributes=True)
++
++    id: int
++    persona_id: int
++    copia_id: int
++    data_inizio: date
++    scadenza: date
++    rinnovato: bool
++    prenotazione_evasa_id: int | None = Field(validation_alias="prenotazione_id")
++
++
++router = APIRouter(prefix="/api/prestiti")
++
++
++@router.post("", status_code=201, response_model=PrestitoRegistrato)
++def registra(dati: NuovoPrestito, request: Request, session: UnitaDiLavoro):
++    oggi = request.app.state.clock.oggi()
++    return prestiti.registra(session, dati.persona_id, dati.copia_id, oggi)
+diff --git a/app/services/prestiti.py b/app/services/prestiti.py
+new file mode 100644
+index 0000000..e945e8b
+--- /dev/null
++++ b/app/services/prestiti.py
+@@ -0,0 +1,104 @@
++"""Registrazione dei prestiti (specifica §2.7, §4.2; BR-05, BR-10, BR-15, BR-23).
++
++Ogni funzione lavora nella transazione del chiamante e non fa commit: verifiche e
++modifiche stanno così nella stessa transazione (BR-50). `oggi` viene sempre dal
++Clock del chiamante.
++"""
++
++from datetime import date, timedelta
++
++from sqlalchemy import select
++from sqlalchemy.orm import Session
++
++from app.domain.copie import StatoCopia, stato_copia
++from app.domain.errors import Conflitto, NonTrovato
++from app.domain.idoneita import idoneita
++from app.models import (
++    Copia,
++    Persona,
++    Prenotazione,
++    Prestito,
++    Riserva,
++    StatoPrenotazione,
++    StatoRiserva,
++)
++from app.services import riserve
++
++DURATA_PRESTITO = timedelta(days=14)
++
++
++def registra(session: Session, persona_id: int, copia_id: int, oggi: date) -> Prestito:
++    """Presta la copia da oggi ed evade l'eventuale prenotazione della persona."""
++    persona = session.get(Persona, persona_id)
++    if persona is None:
++        raise NonTrovato("PERSONA_NON_TROVATA", "Persona non trovata.")
++    copia = session.get(Copia, copia_id)
++    if copia is None:
++        raise NonTrovato("COPIA_NON_TROVATA", "Copia non trovata.")
++
++    _verifica_idoneita(session, persona, oggi)
++    # Al massimo una per persona e attrezzatura (indice `uq_prenotazione_aperta`).
++    prenotazione = session.scalars(
++        select(Prenotazione).where(
++            Prenotazione.persona_id == persona.id,
++            Prenotazione.attrezzatura_id == copia.attrezzatura_id,
++            Prenotazione.stato.in_(
++                (StatoPrenotazione.IN_ATTESA, StatoPrenotazione.RISERVATA)
++            ),
++        )
++    ).one_or_none()
++    _verifica_disponibilita(session, copia, prenotazione)
++
++    prestito = Prestito(
++        persona_id=persona.id,
++        copia_id=copia.id,
++        prenotazione_id=None if prenotazione is None else prenotazione.id,
++        data_inizio=oggi,
++        scadenza=oggi + DURATA_PRESTITO,
++    )
++    session.add(prestito)
++    # Il prestito va salvato prima: la copia prestata non deve risultare libera.
++    session.flush()
++    if prenotazione is not None:
++        riserve.chiudi_prenotazione(
++            session, prenotazione, StatoPrenotazione.EVASA, oggi, copia
++        )
++    return prestito
++
++
++def _verifica_idoneita(session: Session, persona: Persona, oggi: date) -> None:
++    motivi = idoneita(session, persona, oggi).motivi
++    if not motivi:
++        return
++    dettagli = []
++    for voce in motivi:
++        dettaglio = {"motivo": voce.motivo}
++        if voce.fino_al is not None:
++            dettaglio["fino_al"] = voce.fino_al.isoformat()
++        dettagli.append(dettaglio)
++    raise Conflitto(
++        "PERSONA_NON_IDONEA", "La persona non può ricevere nuovi prestiti.", dettagli
++    )
++
++
++def _verifica_disponibilita(
++    session: Session, copia: Copia, prenotazione: Prenotazione | None
++) -> None:
++    """Ammette una copia disponibile o riservata alla prenotazione della persona."""
++    stato = stato_copia(session, copia.id)
++    if stato == StatoCopia.DISPONIBILE:
++        return
++    if stato == StatoCopia.RISERVATA:
++        titolare = session.scalars(
++            select(Riserva.prenotazione_id).where(
++                Riserva.copia_id == copia.id, Riserva.stato == StatoRiserva.ATTIVA
++            )
++        ).one()
++        if prenotazione is not None and titolare == prenotazione.id:
++            return
++        motivo = "RISERVATA_AD_ALTRI"
++    else:
++        motivo = stato
++    raise Conflitto(
++        "COPIA_NON_DISPONIBILE", "La copia non è disponibile.", [{"motivo": motivo}]
++    )
+diff --git a/tests/test_task_010.py b/tests/test_task_010.py
+new file mode 100644
+index 0000000..a7d3939
+--- /dev/null
++++ b/tests/test_task_010.py
+@@ -0,0 +1,427 @@
++"""Test di accettazione del task-010: API registrazione prestito."""
++
++import time
++from concurrent.futures import ThreadPoolExecutor
++from datetime import UTC, date, datetime, timedelta
++from itertools import count
++
++import pytest
++from fastapi.testclient import TestClient
++from sqlalchemy import func, select
++from sqlalchemy.orm import Session
++
++from app.models import (
++    Attrezzatura,
++    Copia,
++    PeriodoServizio,
++    Persona,
++    Prenotazione,
++    Prestito,
++    Riserva,
++)
++from app.services import prestiti, riserve
++from tests.conftest import autentica
++
++OGGI = date(2026, 12, 24)
++
++_progressivo = count(1)
++
++
++@pytest.fixture
++def client(client_autenticato):
++    return client_autenticato
++
++
++@pytest.fixture
++def db(app, client):
++    """Sessione per preparare e controllare i dati, a schema già creato."""
++    with Session(app.state.engine, expire_on_commit=False) as session:
++        yield session
++
++
++def salva(db, entita):
++    db.add(entita)
++    db.commit()
++    return entita
++
++
++def persona(db, attiva=True):
++    n = next(_progressivo)
++    return salva(
++        db,
++        Persona(
++            nome="Anna", cognome="Verdi", email=f"p{n}@example.org", attiva=attiva
++        ),
++    ).id
++
++
++def attrezzatura(db):
++    n = next(_progressivo)
++    return salva(db, Attrezzatura(codice=f"ATT-{n}", nome="Proiettore")).id
++
++
++def copia(db, attrezzatura_id=None, in_servizio=True):
++    esemplare = salva(
++        db,
++        Copia(
++            attrezzatura_id=attrezzatura_id or attrezzatura(db),
++            codice_inventario=f"INV-{next(_progressivo)}",
++        ),
++    )
++    periodo = PeriodoServizio(copia_id=esemplare.id, data_inizio=date(2026, 1, 1))
++    if not in_servizio:
++        periodo.data_fine, periodo.motivo_fine = date(2026, 12, 1), "RITIRATA"
++    salva(db, periodo)
++    return esemplare.id
++
++
++def prenotazione(db, attrezzatura_id, persona_id, ora=9):
++    return salva(
++        db,
++        Prenotazione(
++            persona_id=persona_id,
++            attrezzatura_id=attrezzatura_id,
++            stato="IN_ATTESA",
++            creata_il=datetime(2026, 12, 20, ora, tzinfo=UTC),
++        ),
++    ).id
++
++
++def riserva_copia(db, copia_id):
++    """Riserva la copia al primo in coda, con G = oggi."""
++    assert riserve.assegna_copia_libera(db, db.get_one(Copia, copia_id), OGGI)
++    db.commit()
++
++
++def prestito(db, persona_id, scadenza=date(2027, 1, 1), reso=None):
++    salva(
++        db,
++        Prestito(
++            persona_id=persona_id,
++            copia_id=copia(db),
++            data_inizio=date(2026, 12, 1),
++            scadenza=scadenza,
++            data_restituzione=reso,
++            esito="REGOLARE" if reso else None,
++        ),
++    )
++
++
++def presta(client, persona_id, copia_id):
++    return client.post(
++        "/api/prestiti", json={"persona_id": persona_id, "copia_id": copia_id}
++    )
++
++
++# Ogni transazione è `BEGIN IMMEDIATE`: le letture la chiudono subito, altrimenti
++# la richiesta successiva non otterrebbe il lock.
++def numero_prestiti(db):
++    numero = db.scalar(select(func.count()).select_from(Prestito))
++    db.rollback()
++    return numero
++
++
++def riserve_di(db, copia_id):
++    righe = db.execute(
++        select(Riserva.prenotazione_id, Riserva.stato)
++        .where(Riserva.copia_id == copia_id)
++        .order_by(Riserva.id)
++    ).all()
++    db.rollback()
++    return [tuple(riga) for riga in righe]
++
++
++def stato_prenotazione(db, prenotazione_id):
++    riga = db.execute(
++        select(Prenotazione.stato, Prenotazione.data_chiusura).where(
++            Prenotazione.id == prenotazione_id
++        )
++    ).one()
++    db.rollback()
++    return tuple(riga)
++
++
++def rifiuto(risposta, status, code):
++    assert risposta.status_code == status, risposta.text
++    errore = risposta.json()["error"]
++    assert errore["code"] == code
++    return errore.get("details")
++
++
++def test_prestito_valido(db, client):
++    persona_id, copia_id = persona(db), copia(db)
++
++    risposta = presta(client, persona_id, copia_id)
++
++    assert risposta.status_code == 201, risposta.text
++    corpo = risposta.json()
++    assert corpo == {
++        "id": corpo["id"],
++        "persona_id": persona_id,
++        "copia_id": copia_id,
++        "data_inizio": "2026-12-24",
++        "scadenza": "2027-01-07",
++        "rinnovato": False,
++        "prenotazione_evasa_id": None,
++    }
++    salvato = db.get_one(Prestito, corpo["id"])
++    assert (salvato.data_inizio, salvato.scadenza, salvato.data_restituzione) == (
++        OGGI,
++        date(2027, 1, 7),
++        None,
++    )
++
++
++def test_scadenza_in_anno_bisestile(app, clock):
++    # Prima del login: spostare dopo l'orologio farebbe scadere la sessione.
++    clock.imposta(datetime(2028, 2, 20, 12, tzinfo=UTC))
++    with TestClient(app) as client:
++        autentica(client)
++        with Session(app.state.engine, expire_on_commit=False) as db:
++            ids = persona(db), copia(db)
++        risposta = presta(client, *ids)
++
++    assert risposta.status_code == 201, risposta.text
++    assert risposta.json()["data_inizio"] == "2028-02-20"
++    assert risposta.json()["scadenza"] == "2028-03-05"
++
++
++def test_piu_prestiti_della_stessa_attrezzatura_fino_a_tre(db, client):
++    persona_id, base = persona(db), attrezzatura(db)
++
++    for _ in range(3):
++        assert presta(client, persona_id, copia(db, base)).status_code == 201
++
++
++def _disattivata(db):
++    return persona(db, attiva=False)
++
++
++def _al_limite(db):
++    persona_id = persona(db)
++    for _ in range(3):
++        prestito(db, persona_id)
++    return persona_id
++
++
++def _con_prestito_scaduto(db):
++    persona_id = persona(db)
++    prestito(db, persona_id, scadenza=OGGI - timedelta(days=1))
++    return persona_id
++
++
++def _bloccata(db):
++    persona_id = persona(db)
++    # Reso con 5 giorni di ritardo il 20/12: bloccata fino al 25/12.
++    prestito(db, persona_id, scadenza=date(2026, 12, 15), reso=date(2026, 12, 20))
++    return persona_id
++
++
++@pytest.mark.parametrize(
++    ("prepara", "motivo"),
++    [
++        (_disattivata, {"motivo": "DISATTIVATA"}),
++        (_al_limite, {"motivo": "LIMITE_RAGGIUNTO"}),
++        (_con_prestito_scaduto, {"motivo": "PRESTITO_SCADUTO"}),
++        (_bloccata, {"motivo": "BLOCCATA", "fino_al": "2026-12-25"}),
++    ],
++)
++def test_persona_non_idonea(db, client, prepara, motivo):
++    persona_id, copia_id = prepara(db), copia(db)
++    prima = numero_prestiti(db)
++
++    risposta = presta(client, persona_id, copia_id)
++
++    assert rifiuto(risposta, 409, "PERSONA_NON_IDONEA") == [motivo]
++    assert numero_prestiti(db) == prima
++
++
++def test_persona_non_idonea_riporta_tutti_i_motivi(db, client):
++    persona_id = persona(db, attiva=False)
++    prestito(db, persona_id, scadenza=OGGI - timedelta(days=1))
++    for _ in range(2):
++        prestito(db, persona_id)
++    prestito(db, persona_id, scadenza=date(2026, 12, 15), reso=date(2026, 12, 20))
++
++    risposta = presta(client, persona_id, copia(db))
++
++    assert [d["motivo"] for d in rifiuto(risposta, 409, "PERSONA_NON_IDONEA")] == [
++        "DISATTIVATA",
++        "LIMITE_RAGGIUNTO",
++        "PRESTITO_SCADUTO",
++        "BLOCCATA",
++    ]
++
++
++def _in_prestito(db):
++    copia_id = copia(db)
++    salva(
++        db,
++        Prestito(
++            persona_id=persona(db),
++            copia_id=copia_id,
++            data_inizio=OGGI,
++            scadenza=OGGI + timedelta(days=14),
++        ),
++    )
++    return copia_id
++
++
++def _fuori_servizio(db):
++    return copia(db, in_servizio=False)
++
++
++def _riservata_ad_altri(db):
++    base = attrezzatura(db)
++    copia_id = copia(db, base)
++    prenotazione(db, base, persona(db))
++    riserva_copia(db, copia_id)
++    return copia_id
++
++
++@pytest.mark.parametrize(
++    ("prepara", "motivo"),
++    [
++        (_in_prestito, "IN_PRESTITO"),
++        (_fuori_servizio, "FUORI_SERVIZIO"),
++        (_riservata_ad_altri, "RISERVATA_AD_ALTRI"),
++    ],
++)
++def test_copia_non_disponibile(db, client, prepara, motivo):
++    copia_id, persona_id = prepara(db), persona(db)
++    prima = numero_prestiti(db)
++
++    risposta = presta(client, persona_id, copia_id)
++
++    assert rifiuto(risposta, 409, "COPIA_NON_DISPONIBILE") == [{"motivo": motivo}]
++    assert numero_prestiti(db) == prima
++
++
++def test_copia_riservata_ad_altri_anche_a_chi_e_in_coda(db, client):
++    base = attrezzatura(db)
++    copia_id, in_coda = copia(db, base), persona(db)
++    prenotazione(db, base, persona(db), ora=8)
++    seconda = prenotazione(db, base, in_coda, ora=9)
++    riserva_copia(db, copia_id)
++
++    risposta = presta(client, in_coda, copia_id)
++
++    assert rifiuto(risposta, 409, "COPIA_NON_DISPONIBILE") == [
++        {"motivo": "RISERVATA_AD_ALTRI"}
++    ]
++    assert stato_prenotazione(db, seconda) == ("IN_ATTESA", None)
++
++
++def test_persona_o_copia_inesistente(db, client):
++    rifiuto(presta(client, 999, copia(db)), 404, "PERSONA_NON_TROVATA")
++    rifiuto(presta(client, persona(db), 999), 404, "COPIA_NON_TROVATA")
++    assert numero_prestiti(db) == 0
++
++
++def test_il_titolare_ritira_la_copia_riservata(db, client):
++    base = attrezzatura(db)
++    copia_id, titolare = copia(db, base), persona(db)
++    sua = prenotazione(db, base, titolare, ora=8)
++    successiva = prenotazione(db, base, persona(db), ora=9)
++    riserva_copia(db, copia_id)
++
++    risposta = presta(client, titolare, copia_id)
++
++    assert risposta.status_code == 201, risposta.text
++    assert risposta.json()["prenotazione_evasa_id"] == sua
++    assert db.get_one(Prestito, risposta.json()["id"]).prenotazione_id == sua
++    assert stato_prenotazione(db, sua) == ("EVASA", OGGI)
++    assert stato_prenotazione(db, successiva) == ("IN_ATTESA", None)
++    assert riserve_di(db, copia_id) == [(sua, "EVASA")]
++
++
++def test_il_titolare_ritira_un_altra_copia_e_la_liberata_va_al_successivo(db, client):
++    base = attrezzatura(db)
++    riservata, titolare = copia(db, base), persona(db)
++    sua = prenotazione(db, base, titolare, ora=8)
++    successiva = prenotazione(db, base, persona(db), ora=9)
++    riserva_copia(db, riservata)
++    # Inserita senza passare dal motore, che la riserverebbe subito al successivo:
++    # è l'unico modo di avere insieme una copia libera e qualcuno in attesa.
++    altra = copia(db, base)
++
++    risposta = presta(client, titolare, altra)
++
++    assert risposta.status_code == 201, risposta.text
++    assert risposta.json()["copia_id"] == altra
++    assert risposta.json()["prenotazione_evasa_id"] == sua
++    assert stato_prenotazione(db, sua) == ("EVASA", OGGI)
++    assert stato_prenotazione(db, successiva) == ("RISERVATA", None)
++    assert riserve_di(db, riservata) == [
++        (sua, "SOSTITUITA"),
++        (successiva, "ATTIVA"),
++    ]
++    assert riserve_di(db, altra) == []
++
++
++def test_il_prestito_evade_anche_una_prenotazione_in_attesa(db, client):
++    base, titolare = attrezzatura(db), persona(db)
++    sua = prenotazione(db, base, titolare)
++
++    risposta = presta(client, titolare, copia(db, base))
++
++    assert risposta.status_code == 201, risposta.text
++    assert risposta.json()["prenotazione_evasa_id"] == sua
++    assert stato_prenotazione(db, sua) == ("EVASA", OGGI)
++
++
++def _in_parallelo(monkeypatch, client, richieste):
++    """Esegue insieme le richieste e ne restituisce le risposte, per status.
++
++    La pausa dopo il controllo di idoneità allarga la finestra di gara: senza una
++    transazione unica entrambe supererebbero le verifiche.
++    """
++    originale = prestiti.idoneita
++
++    def lenta(*args):
++        esito = originale(*args)
++        time.sleep(0.3)
++        return esito
++
++    monkeypatch.setattr(prestiti, "idoneita", lenta)
++    with ThreadPoolExecutor(max_workers=2) as pool:
++        risposte = list(pool.map(lambda ids: presta(client, *ids), richieste))
++    return sorted(risposte, key=lambda r: r.status_code)
++
++
++def test_due_richieste_concorrenti_sulla_stessa_copia(db, client, monkeypatch):
++    copia_id = copia(db)
++    richieste = [(persona(db), copia_id), (persona(db), copia_id)]
++
++    riuscita, rifiutata = _in_parallelo(monkeypatch, client, richieste)
++
++    assert riuscita.status_code == 201, riuscita.text
++    assert rifiuto(rifiutata, 409, "COPIA_NON_DISPONIBILE") == [
++        {"motivo": "IN_PRESTITO"}
++    ]
++    assert numero_prestiti(db) == 1
++
++
++def test_due_richieste_concorrenti_sul_terzo_prestito(db, client, monkeypatch):
++    persona_id = persona(db)
++    for _ in range(2):
++        prestito(db, persona_id)
++    richieste = [(persona_id, copia(db)), (persona_id, copia(db))]
++
++    riuscita, rifiutata = _in_parallelo(monkeypatch, client, richieste)
++
++    assert riuscita.status_code == 201, riuscita.text
++    assert rifiuto(rifiutata, 409, "PERSONA_NON_IDONEA") == [
++        {"motivo": "LIMITE_RAGGIUNTO"}
++    ]
++    assert numero_prestiti(db) == 3
++
++
++@pytest.mark.parametrize("campo", ["data_inizio", "scadenza"])
++def test_date_in_input_rifiutate(db, client, campo):
++    corpo = {"persona_id": persona(db), "copia_id": copia(db), campo: "2026-12-01"}
++
++    risposta = client.post("/api/prestiti", json=corpo)
++
++    assert [d["campo"] for d in rifiuto(risposta, 422, "VALIDAZIONE")] == [campo]
++    assert numero_prestiti(db) == 0

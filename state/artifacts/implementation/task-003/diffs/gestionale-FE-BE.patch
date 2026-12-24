@@ -1,0 +1,630 @@
+diff --git a/app/db.py b/app/db.py
+index 092e4d4..cc8773c 100644
+--- a/app/db.py
++++ b/app/db.py
+@@ -2,7 +2,7 @@
+ 
+ from pathlib import Path
+ 
+-from sqlalchemy import URL, Engine, create_engine, event
++from sqlalchemy import URL, ColumnElement, Engine, create_engine, event, func
+ 
+ from app.models import Base
+ 
+@@ -26,6 +26,14 @@ def init_schema(engine: Engine) -> None:
+         Base.metadata.create_all(connection)
+ 
+ 
++def contiene(colonna: ColumnElement[str], testo: str) -> ColumnElement[bool]:
++    """Ricerca per sottostringa con casefold Unicode (BR-07).
++
++    Usa `instr` e non `LIKE`: `%` e `_` sono caratteri come gli altri.
++    """
++    return func.instr(func.casefold(colonna), testo.casefold()) > 0
++
++
+ def _configura_connessione(dbapi_connection, _record) -> None:
+     # pysqlite non deve emettere il suo BEGIN implicito: lo fa `_begin_immediate`.
+     dbapi_connection.isolation_level = None
+diff --git a/app/domain/errors.py b/app/domain/errors.py
+new file mode 100644
+index 0000000..3caa638
+--- /dev/null
++++ b/app/domain/errors.py
+@@ -0,0 +1,23 @@
++"""Eccezioni di dominio; la corrispondenza con gli stati HTTP è in `app.errors`."""
++
++
++class ErroreDominio(Exception):
++    """Operazione rifiutata, con codice stabile e messaggio in italiano."""
++
++    def __init__(self, code: str, message: str, details: list[dict] | None = None) -> None:
++        super().__init__(code)
++        self.code = code
++        self.message = message
++        self.details = details
++
++
++class NonTrovato(ErroreDominio):
++    """La risorsa richiesta non esiste."""
++
++
++class Conflitto(ErroreDominio):
++    """Lo stato dei dati non consente l'operazione."""
++
++
++class RegolaViolata(ErroreDominio):
++    """Dati formalmente corretti ma non accettabili."""
+diff --git a/app/errors.py b/app/errors.py
+new file mode 100644
+index 0000000..99066d9
+--- /dev/null
++++ b/app/errors.py
+@@ -0,0 +1,120 @@
++"""Formato di errore delle API e mappatura delle eccezioni su HTTP (specifica §2.1).
++
++`{"error": {"code": ..., "message": ..., "details": [...]}}`, con `details`
++presente solo quando utile.
++"""
++
++from fastapi import FastAPI, Request
++from fastapi.exceptions import RequestValidationError
++from fastapi.responses import JSONResponse
++from starlette.exceptions import HTTPException
++
++from app.domain.errors import Conflitto, ErroreDominio, NonTrovato, RegolaViolata
++
++_STATI_DOMINIO = {NonTrovato: 404, Conflitto: 409, RegolaViolata: 422}
++
++
++class DatabaseOccupato(Exception):
++    """Il lock sul database non è stato ottenuto in tempo."""
++
++
++# `{...}` è sostituito con i valori del contesto dell'errore Pydantic.
++_MOTIVI = {
++    "missing": "Campo obbligatorio mancante",
++    "extra_forbidden": "Campo non previsto",
++    "json_invalid": "JSON non valido",
++    "model_type": "Deve essere un oggetto",
++    "model_attributes_type": "Deve essere un oggetto",
++    "dict_type": "Deve essere un oggetto",
++    "list_type": "Deve essere un elenco",
++    "string_type": "Deve essere una stringa",
++    "string_too_short": "Lunghezza minima: {min_length}",
++    "string_too_long": "Lunghezza massima: {max_length}",
++    "string_pattern_mismatch": "Formato non valido",
++    "int_type": "Deve essere un numero intero",
++    "int_parsing": "Deve essere un numero intero",
++    "int_parsing_size": "Numero troppo grande",
++    "int_from_float": "Deve essere un numero intero",
++    "float_type": "Deve essere un numero",
++    "float_parsing": "Deve essere un numero",
++    "bool_type": "Deve essere vero o falso",
++    "bool_parsing": "Deve essere vero o falso",
++    "greater_than": "Deve essere maggiore di {gt}",
++    "greater_than_equal": "Deve essere maggiore o uguale a {ge}",
++    "less_than": "Deve essere minore di {lt}",
++    "less_than_equal": "Deve essere minore o uguale a {le}",
++    "date_type": "Data non valida (formato AAAA-MM-GG)",
++    "date_parsing": "Data non valida (formato AAAA-MM-GG)",
++    "date_from_datetime_parsing": "Data non valida (formato AAAA-MM-GG)",
++    "date_from_datetime_inexact": "Data non valida (formato AAAA-MM-GG)",
++    "enum": "Valore non ammesso",
++    "literal_error": "Valore non ammesso",
++}
++
++
++def register_error_handlers(app: FastAPI) -> None:
++    app.add_exception_handler(ErroreDominio, _errore_dominio)
++    app.add_exception_handler(RequestValidationError, _errore_validazione)
++    app.add_exception_handler(DatabaseOccupato, _database_occupato)
++    app.add_exception_handler(HTTPException, _errore_http)
++    # Starlette risponde con questo gestore e poi rilancia: la traccia va nei log.
++    app.add_exception_handler(Exception, _errore_interno)
++
++
++def _risposta(
++    status: int,
++    code: str,
++    message: str,
++    details: list[dict] | None = None,
++    headers: dict[str, str] | None = None,
++) -> JSONResponse:
++    errore = {"code": code, "message": message}
++    if details:
++        errore["details"] = details
++    return JSONResponse({"error": errore}, status_code=status, headers=headers)
++
++
++def _validazione(details: list[dict]) -> JSONResponse:
++    return _risposta(422, "VALIDAZIONE", "I dati della richiesta non sono validi.", details)
++
++
++async def _errore_dominio(_request: Request, errore: ErroreDominio) -> JSONResponse:
++    status = next(
++        stato for tipo, stato in _STATI_DOMINIO.items() if isinstance(errore, tipo)
++    )
++    return _risposta(status, errore.code, errore.message, errore.details)
++
++
++async def _errore_validazione(
++    _request: Request, errore: RequestValidationError
++) -> JSONResponse:
++    return _validazione([_dettaglio(voce) for voce in errore.errors()])
++
++
++def _dettaglio(voce: dict) -> dict[str, str]:
++    origine, *percorso = voce["loc"]
++    # Per il JSON malformato il percorso è la posizione del carattere, non un campo.
++    if voce["type"] == "json_invalid":
++        percorso = []
++    campo = ".".join(str(parte) for parte in percorso) or str(origine)
++    modello = _MOTIVI.get(voce["type"], "Valore non valido")
++    return {"campo": campo, "motivo": modello.format(**voce.get("ctx", {}))}
++
++
++async def _database_occupato(_request: Request, _errore: DatabaseOccupato) -> JSONResponse:
++    return _risposta(503, "DATABASE_OCCUPATO", "Il database è occupato. Riprovare.")
++
++
++async def _errore_http(_request: Request, errore: HTTPException) -> JSONResponse:
++    # FastAPI usa 400 quando non riesce a leggere il corpo (es. non è UTF-8).
++    if errore.status_code == 400:
++        return _validazione([{"campo": "body", "motivo": "Corpo non leggibile"}])
++    code, message = {
++        404: ("NON_TROVATO", "Risorsa non trovata."),
++        405: ("METODO_NON_CONSENTITO", "Metodo non consentito."),
++    }.get(errore.status_code, ("ERRORE_HTTP", "Richiesta non accettata."))
++    return _risposta(errore.status_code, code, message, headers=errore.headers)
++
++
++async def _errore_interno(_request: Request, _errore: Exception) -> JSONResponse:
++    return _risposta(500, "ERRORE_INTERNO", "Si è verificato un errore interno.")
+diff --git a/app/main.py b/app/main.py
+index 954fa3c..e9c9e56 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -8,6 +8,8 @@ from fastapi import FastAPI
+ from app.clock import Clock
+ from app.config import Settings, load_settings
+ from app.db import create_db_engine, init_schema
++from app.errors import register_error_handlers
++from app.services.allineamento import allinea
+ 
+ 
+ def create_app(settings: Settings | None = None, clock: Clock | None = None) -> FastAPI:
+@@ -30,4 +32,6 @@ def create_app(settings: Settings | None = None, clock: Clock | None = None) ->
+     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+     app.state.settings = settings
+     app.state.clock = clock
++    app.state.allineamento = allinea
++    register_error_handlers(app)
+     return app
+diff --git a/app/pagination.py b/app/pagination.py
+new file mode 100644
+index 0000000..1b02b83
+--- /dev/null
++++ b/app/pagination.py
+@@ -0,0 +1,40 @@
++"""Elenchi paginati (specifica §2.1)."""
++
++from pydantic import BaseModel, Field
++from sqlalchemy import Select, func, select
++from sqlalchemy.orm import Session
++
++from app.schemas import Schema
++
++
++class ParametriPagina(Schema):
++    """Query di un elenco: `Annotated[ParametriPagina, Query()]`.
++
++    Gli elenchi con filtri la estendono con i propri campi.
++    """
++
++    page: int = Field(default=1, ge=1)
++    page_size: int = Field(default=50, ge=1, le=200)
++
++
++class Pagina[T](BaseModel):
++    items: list[T]
++    page: int
++    page_size: int
++    total: int
++
++
++def impagina(session: Session, query: Select, parametri: ParametriPagina) -> dict:
++    """Esegue `query` (una sola entità o colonna, già ordinata) per la pagina chiesta."""
++    total = session.scalar(select(func.count()).select_from(query.order_by(None).subquery()))
++    offset = (parametri.page - 1) * parametri.page_size
++    items = []
++    # Oltre la fine non si interroga: un `page` enorme supererebbe gli interi di SQLite.
++    if offset < total:
++        items = session.scalars(query.limit(parametri.page_size).offset(offset)).all()
++    return {
++        "items": items,
++        "page": parametri.page,
++        "page_size": parametri.page_size,
++        "total": total,
++    }
+diff --git a/app/schemas.py b/app/schemas.py
+new file mode 100644
+index 0000000..07e7cb3
+--- /dev/null
++++ b/app/schemas.py
+@@ -0,0 +1,27 @@
++"""Base degli schemi delle richieste (specifica §2.1)."""
++
++from typing import Any
++
++from pydantic import BaseModel, ConfigDict, ValidationInfo, field_validator
++
++
++class SenzaStrip:
++    """Marcatore per i campi da non privare degli spazi, es. la password.
++
++    Uso: `password: Annotated[str, SenzaStrip]`; per un campo facoltativo
++    `Annotated[str | None, SenzaStrip]`.
++    """
++
++
++class Schema(BaseModel):
++    """Rifiuta i campi non previsti e toglie gli spazi esterni prima di validare."""
++
++    model_config = ConfigDict(extra="forbid")
++
++    @field_validator("*", mode="before")
++    @classmethod
++    def _strip(cls, valore: Any, info: ValidationInfo) -> Any:
++        campo = cls.model_fields[info.field_name]
++        if isinstance(valore, str) and SenzaStrip not in campo.metadata:
++            return valore.strip()
++        return valore
+diff --git a/app/services/allineamento.py b/app/services/allineamento.py
+new file mode 100644
+index 0000000..b52258e
+--- /dev/null
++++ b/app/services/allineamento.py
+@@ -0,0 +1,9 @@
++"""Allineamento delle riserve (specifica §4.5), eseguito prima di ogni operazione."""
++
++from datetime import date
++
++from sqlalchemy.orm import Session
++
++
++def allinea(session: Session, oggi: date) -> None:
++    """Non ancora implementato: non modifica nulla."""
+diff --git a/app/uow.py b/app/uow.py
+new file mode 100644
+index 0000000..15a4206
+--- /dev/null
++++ b/app/uow.py
+@@ -0,0 +1,55 @@
++"""Unità di lavoro di una richiesta sui dati di dominio (specifica §1.3).
++
++`BEGIN IMMEDIATE`, allineamento, poi l'operazione dentro un savepoint:
++
++- operazione riuscita: commit;
++- operazione rifiutata: si annulla il savepoint e si conferma l'allineamento;
++- errore inatteso: rollback dell'intera transazione.
++
++Gli endpoint, `GET` comprese, ricevono la sessione dichiarando un parametro
++di tipo `UnitaDiLavoro`. Non devono chiamare `commit()` né `rollback()`.
++"""
++
++import sqlite3
++from collections.abc import Iterator
++from typing import Annotated
++
++from fastapi import Depends, Request
++from fastapi.exceptions import RequestValidationError
++from sqlalchemy.exc import OperationalError
++from sqlalchemy.orm import Session
++from starlette.exceptions import HTTPException
++
++from app.domain.errors import ErroreDominio
++from app.errors import DatabaseOccupato
++
++_RIFIUTI = (ErroreDominio, RequestValidationError, HTTPException)
++
++
++def _unita_di_lavoro(request: Request) -> Iterator[Session]:
++    state = request.app.state
++    try:
++        with Session(state.engine) as session:
++            session.connection()  # apre subito la transazione e prende il lock
++            state.allineamento(session, state.clock.oggi())
++            savepoint = session.begin_nested()
++            try:
++                yield session
++            except _RIFIUTI as rifiuto:
++                if isinstance(rifiuto, HTTPException) and rifiuto.status_code >= 500:
++                    raise
++                savepoint.rollback()
++                session.commit()
++                raise
++            session.commit()
++    except OperationalError as errore:
++        # Il byte basso è il codice primario (es. SQLITE_BUSY_SNAPSHOT → SQLITE_BUSY).
++        codice = getattr(errore.orig, "sqlite_errorcode", None)
++        if codice is not None and codice & 0xFF == sqlite3.SQLITE_BUSY:
++            raise DatabaseOccupato from errore
++        raise
++
++
++# `scope="function"`: il commit avviene prima dell'invio della risposta, così un
++# suo fallimento arriva al client invece di seguire un esito già comunicato.
++UnitaDiLavoro = Annotated[Session, Depends(_unita_di_lavoro, scope="function")]
+diff --git a/tests/test_task_003.py b/tests/test_task_003.py
+new file mode 100644
+index 0000000..fdd06a0
+--- /dev/null
++++ b/tests/test_task_003.py
+@@ -0,0 +1,266 @@
++"""Test di accettazione del task-003, su un router di prova."""
++
++import sqlite3
++import time
++from datetime import UTC, datetime
++from typing import Annotated
++
++import pytest
++from fastapi import APIRouter, Query
++from fastapi.testclient import TestClient
++from pydantic import Field
++from sqlalchemy import select
++from sqlalchemy.orm import Session
++
++from app.clock import FakeClock
++from app.db import contiene
++from app.domain.errors import Conflitto
++from app.main import create_app
++from app.models import Attrezzatura
++from app.pagination import Pagina, ParametriPagina, impagina
++from app.schemas import Schema, SenzaStrip
++from app.uow import UnitaDiLavoro
++
++
++class Corpo(Schema):
++    nome: str = Field(min_length=1)
++    quantita: int
++    segreto: Annotated[str, SenzaStrip] = ""
++
++
++class Filtri(ParametriPagina):
++    q: str = ""
++
++
++class Voce(Schema):
++    codice: str
++
++
++router = APIRouter(prefix="/api/prova")
++
++
++def _scrivi(session, codice):
++    session.add(Attrezzatura(codice=codice, nome=codice))
++    session.flush()
++
++
++@router.post("/corpo")
++def corpo(dati: Corpo, session: UnitaDiLavoro):
++    return dati.model_dump()
++
++
++@router.get("/elementi/{elemento_id}")
++def elemento(elemento_id: int, session: UnitaDiLavoro):
++    return {"id": elemento_id}
++
++
++@router.get("/elenco", response_model=Pagina[Voce])
++def elenco(filtri: Annotated[Filtri, Query()], session: UnitaDiLavoro):
++    query = (
++        select(Attrezzatura)
++        .where(contiene(Attrezzatura.nome, filtri.q))
++        .order_by(Attrezzatura.nome)
++    )
++    pagina = impagina(session, query, filtri)
++    pagina["items"] = [{"codice": voce.codice} for voce in pagina["items"]]
++    return pagina
++
++
++@router.post("/rifiutata")
++def rifiutata(session: UnitaDiLavoro):
++    _scrivi(session, "operazione")
++    raise Conflitto("CODICE_DUPLICATO", "Codice già presente.")
++
++
++@router.post("/guasta")
++def guasta(session: UnitaDiLavoro):
++    _scrivi(session, "operazione")
++    raise RuntimeError("dettaglio-tecnico-riservato")
++
++
++@router.post("/riuscita")
++def riuscita(session: UnitaDiLavoro):
++    _scrivi(session, "operazione")
++
++
++@pytest.fixture
++def app(monkeypatch, credenziali, tmp_path):
++    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "app.db"))
++    app = create_app(clock=FakeClock(datetime(2026, 12, 24, 12, tzinfo=UTC)))
++    app.include_router(router)
++    return app
++
++
++@pytest.fixture
++def client(app):
++    with TestClient(app, raise_server_exceptions=False) as client:
++        yield client
++
++
++def codici(app):
++    with Session(app.state.engine) as session:
++        return sorted(session.scalars(select(Attrezzatura.codice)))
++
++
++def hook_che_scrive(session, oggi):
++    _scrivi(session, "hook")
++
++
++def errore_di_validazione(risposta):
++    assert risposta.status_code == 422
++    errore = risposta.json()["error"]
++    assert errore.keys() == {"code", "message", "details"}
++    assert errore["code"] == "VALIDAZIONE"
++    assert errore["message"] == "I dati della richiesta non sono validi."
++    return errore["details"]
++
++
++@pytest.mark.parametrize(
++    ("body", "campo", "motivo"),
++    [
++        ({"nome": "a"}, "quantita", "Campo obbligatorio mancante"),
++        ({"nome": "a", "quantita": "due"}, "quantita", "Deve essere un numero intero"),
++        ({"nome": "a", "quantita": 1, "altro": 1}, "altro", "Campo non previsto"),
++        ({"nome": "   ", "quantita": 1}, "nome", "Lunghezza minima: 1"),
++    ],
++)
++def test_body_non_valido(client, body, campo, motivo):
++    risposta = client.post("/api/prova/corpo", json=body)
++
++    assert errore_di_validazione(risposta) == [{"campo": campo, "motivo": motivo}]
++
++
++@pytest.mark.parametrize("contenuto", [b"{", b"\xff", b""])
++def test_corpo_illeggibile_o_assente(client, contenuto):
++    risposta = client.post(
++        "/api/prova/corpo",
++        content=contenuto,
++        headers={"Content-Type": "application/json"},
++    )
++
++    assert errore_di_validazione(risposta)[0]["campo"] == "body"
++
++
++@pytest.mark.parametrize(
++    ("url", "campo"),
++    [
++        ("/api/prova/elementi/abc", "elemento_id"),
++        ("/api/prova/elenco?page=abc", "page"),
++        ("/api/prova/elenco?altro=1", "altro"),
++    ],
++)
++def test_query_e_path_non_validi(client, url, campo):
++    assert [d["campo"] for d in errore_di_validazione(client.get(url))] == [campo]
++
++
++def test_strip_delle_stringhe_salvo_campi_esclusi(client):
++    body = {"nome": "  Anna ", "quantita": 1, "segreto": " s "}
++
++    risposta = client.post("/api/prova/corpo", json=body)
++
++    assert risposta.json() == {"nome": "Anna", "quantita": 1, "segreto": " s "}
++
++
++@pytest.mark.parametrize(
++    ("query", "campo"),
++    [("page=0", "page"), ("page_size=0", "page_size"), ("page_size=201", "page_size")],
++)
++def test_limiti_di_paginazione(client, query, campo):
++    risposta = client.get(f"/api/prova/elenco?{query}")
++
++    assert [d["campo"] for d in errore_di_validazione(risposta)] == [campo]
++
++
++def test_default_e_pagine(app, client):
++    assert client.get("/api/prova/elenco").json() == {
++        "items": [],
++        "page": 1,
++        "page_size": 50,
++        "total": 0,
++    }
++    with Session(app.state.engine) as session, session.begin():
++        for codice in ("a", "b", "c"):
++            _scrivi(session, codice)
++
++    assert client.get("/api/prova/elenco?page=2&page_size=2").json() == {
++        "items": [{"codice": "c"}],
++        "page": 2,
++        "page_size": 2,
++        "total": 3,
++    }
++    oltre = client.get(f"/api/prova/elenco?page={10**30}&page_size=200")
++    assert oltre.status_code == 200
++    assert oltre.json()["items"] == []
++
++
++@pytest.mark.parametrize(
++    ("q", "attesi"),
++    [("%", ["100% lana"]), ("_", ["cavo_hdmi"]), ("STRASSE", ["Straße"])],
++)
++def test_ricerca_letterale_e_casefold(app, client, q, attesi):
++    with Session(app.state.engine) as session, session.begin():
++        for codice in ("100% lana", "cavo_hdmi", "Straße", "cavo hdmi 100"):
++            _scrivi(session, codice)
++
++    risposta = client.get("/api/prova/elenco", params={"q": q})
++
++    assert [voce["codice"] for voce in risposta.json()["items"]] == attesi
++
++
++def test_rifiuto_conserva_l_allineamento_e_annulla_l_operazione(app, client):
++    app.state.allineamento = hook_che_scrive
++
++    risposta = client.post("/api/prova/rifiutata")
++
++    assert risposta.status_code == 409
++    assert risposta.json() == {
++        "error": {"code": "CODICE_DUPLICATO", "message": "Codice già presente."}
++    }
++    assert codici(app) == ["hook"]
++
++
++def test_operazione_riuscita_conferma_tutto(app, client):
++    app.state.allineamento = hook_che_scrive
++
++    assert client.post("/api/prova/riuscita").status_code == 200
++    assert codici(app) == ["hook", "operazione"]
++
++
++def test_anche_le_get_eseguono_l_allineamento(app, client):
++    app.state.allineamento = hook_che_scrive
++
++    assert client.get("/api/prova/elementi/1").status_code == 200
++    assert codici(app) == ["hook"]
++
++
++def test_errore_inatteso_senza_dettagli_e_senza_scritture(app, client):
++    app.state.allineamento = hook_che_scrive
++
++    risposta = client.post("/api/prova/guasta")
++
++    assert risposta.status_code == 500
++    assert risposta.json() == {
++        "error": {
++            "code": "ERRORE_INTERNO",
++            "message": "Si è verificato un errore interno.",
++        }
++    }
++    assert codici(app) == []
++
++
++def test_database_bloccato(app, client):
++    altra = sqlite3.connect(app.state.settings.database_path, isolation_level=None)
++    try:
++        altra.execute("BEGIN IMMEDIATE")
++        inizio = time.monotonic()
++        risposta = client.post("/api/prova/riuscita")
++        attesa = time.monotonic() - inizio
++    finally:
++        altra.close()
++
++    assert risposta.status_code == 503
++    assert risposta.json()["error"]["code"] == "DATABASE_OCCUPATO"
++    assert 4.5 <= attesa < 8
++    # Rilasciato il lock, il servizio riprende.
++    assert client.post("/api/prova/riuscita").status_code == 200
++    assert codici(app) == ["operazione"]

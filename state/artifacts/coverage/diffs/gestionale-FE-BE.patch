@@ -1,0 +1,2340 @@
+diff --git a/tests/unit/__init__.py b/tests/unit/__init__.py
+new file mode 100644
+index 0000000..e69de29
+diff --git a/tests/unit/conftest.py b/tests/unit/conftest.py
+new file mode 100644
+index 0000000..13648a9
+--- /dev/null
++++ b/tests/unit/conftest.py
+@@ -0,0 +1,29 @@
++"""Fixture degli unit test: nessun database, la sessione SQLAlchemy è un mock."""
++
++import asyncio
++from concurrent.futures import ThreadPoolExecutor
++from datetime import date
++from unittest.mock import MagicMock
++
++import pytest
++from sqlalchemy.orm import Session
++
++
++@pytest.fixture
++def session():
++    return MagicMock(spec=Session)
++
++
++@pytest.fixture
++def oggi():
++    return date(2026, 12, 24)
++
++
++def esegui_coroutine(coroutine):
++    """Come `asyncio.run`, ma in un thread a parte.
++
++    Nella suite completa Playwright lascia un event loop attivo nel thread
++    principale, dove `asyncio.run` fallirebbe.
++    """
++    with ThreadPoolExecutor(max_workers=1) as esecutore:
++        return esecutore.submit(asyncio.run, coroutine).result()
+diff --git a/tests/unit/test_autenticazione.py b/tests/unit/test_autenticazione.py
+new file mode 100644
+index 0000000..071a601
+--- /dev/null
++++ b/tests/unit/test_autenticazione.py
+@@ -0,0 +1,179 @@
++from datetime import UTC, datetime, timedelta
++from unittest.mock import MagicMock
++
++import pytest
++from argon2.exceptions import VerifyMismatchError
++from pydantic import SecretStr
++
++from app.clock import FakeClock
++from app.config import Settings
++from app.services import autenticazione as mod
++from app.services.autenticazione import (
++    Autenticazione,
++    CredenzialiNonValide,
++    Sessioni,
++    TroppiTentativi,
++)
++
++
++@pytest.fixture
++def clock():
++    return FakeClock(datetime(2026, 12, 24, 12, tzinfo=UTC))
++
++
++@pytest.fixture
++def hasher(monkeypatch):
++    """Sostituisce Argon2: corretta solo la password `giusta`."""
++    finto = MagicMock()
++
++    def verifica(_hash, password):
++        if password != b"giusta":
++            raise VerifyMismatchError
++
++    finto.verify.side_effect = verifica
++    monkeypatch.setattr(mod, "PasswordHasher", lambda: finto)
++    return finto
++
++
++@pytest.fixture
++def auth(hasher, clock):
++    settings = Settings(admin_username="admin", admin_password=SecretStr("giusta"))
++    return Autenticazione(settings, clock)
++
++
++def fallisci(auth, volte):
++    for _ in range(volte):
++        with pytest.raises(CredenzialiNonValide):
++            auth.verifica("admin", "errata")
++
++
++def test_verifica_credenziali_corrette_restituisce_lo_username(auth):
++    assert auth.verifica("admin", "giusta") == "admin"
++
++
++@pytest.mark.parametrize("username, password", [("x", "giusta"), ("admin", "x"), ("\ud800", "giusta")])
++def test_verifica_credenziali_errate_solleva_credenziali_non_valide(auth, username, password):
++    with pytest.raises(CredenzialiNonValide):
++        auth.verifica(username, password)
++
++
++def test_verifica_username_errato_controlla_comunque_la_password(auth, hasher):
++    with pytest.raises(CredenzialiNonValide):
++        auth.verifica("altro", "giusta")
++
++    hasher.verify.assert_called_once()
++
++
++def test_verifica_quattro_fallimenti_non_blocca(auth):
++    fallisci(auth, 4)
++
++    assert auth.verifica("admin", "giusta") == "admin"
++
++
++def test_verifica_cinque_fallimenti_blocca_anche_le_credenziali_corrette(auth):
++    fallisci(auth, 5)
++
++    with pytest.raises(TroppiTentativi):
++        auth.verifica("admin", "giusta")
++
++
++def test_verifica_durante_il_blocco_arrotonda_l_attesa_per_eccesso(auth, clock):
++    fallisci(auth, 5)
++    clock.avanza(timedelta(seconds=10.5))
++
++    with pytest.raises(TroppiTentativi) as errore:
++        auth.verifica("admin", "giusta")
++
++    assert errore.value.secondi == 290
++
++
++def test_verifica_tentativo_rifiutato_non_prolunga_il_blocco(auth, clock):
++    fallisci(auth, 5)
++    clock.avanza(timedelta(minutes=4))
++    with pytest.raises(TroppiTentativi):
++        auth.verifica("admin", "errata")
++    clock.avanza(timedelta(minutes=1))
++
++    assert auth.verifica("admin", "giusta") == "admin"
++
++
++def test_verifica_successo_azzera_il_contatore(auth):
++    fallisci(auth, 4)
++    auth.verifica("admin", "giusta")
++    fallisci(auth, 4)
++
++    assert auth.verifica("admin", "giusta") == "admin"
++
++
++def test_verifica_fallimenti_fuori_finestra_non_contano(auth, clock):
++    fallisci(auth, 4)
++    clock.avanza(timedelta(minutes=5, seconds=1))
++    fallisci(auth, 1)
++
++    assert auth.verifica("admin", "giusta") == "admin"
++
++
++def test_verifica_quinto_fallimento_al_limite_della_finestra_blocca(auth, clock):
++    fallisci(auth, 4)
++    clock.avanza(timedelta(minutes=5))
++    fallisci(auth, 1)
++
++    with pytest.raises(TroppiTentativi):
++        auth.verifica("admin", "giusta")
++
++
++@pytest.fixture
++def sessioni(clock):
++    return Sessioni(clock, timedelta(minutes=30), timedelta(hours=8))
++
++
++def test_crea_due_sessioni_genera_token_diversi(sessioni):
++    assert sessioni.crea("admin")[0] != sessioni.crea("admin")[0]
++
++
++def test_sessione_repr_non_rivela_il_token_csrf(sessioni):
++    _, sessione = sessioni.crea("admin")
++
++    assert sessione.csrf_token not in repr(sessione)
++
++
++@pytest.mark.parametrize("minuti, valida", [(29, True), (30, False)])
++def test_trova_al_limite_di_inattivita(sessioni, clock, minuti, valida):
++    token, _ = sessioni.crea("admin")
++    clock.avanza(timedelta(minutes=minuti))
++
++    assert (sessioni.trova(token) is not None) is valida
++
++
++def test_trova_non_prolunga_la_sessione(sessioni, clock):
++    token, _ = sessioni.crea("admin")
++    clock.avanza(timedelta(minutes=20))
++    sessioni.trova(token)
++    clock.avanza(timedelta(minutes=20))
++
++    assert sessioni.trova(token) is None
++
++
++def test_trova_oltre_la_durata_massima_nonostante_l_attivita_restituisce_none(sessioni, clock):
++    token, sessione = sessioni.crea("admin")
++    for _ in range(24):
++        clock.avanza(timedelta(minutes=20))
++        sessioni.registra_attivita(sessione)
++
++    assert sessioni.trova(token) is None
++
++
++def test_crea_con_sessioni_scadute_le_rimuove(sessioni, clock):
++    vecchio, _ = sessioni.crea("admin")
++    clock.avanza(timedelta(hours=1))
++    sessioni.crea("admin")
++
++    assert vecchio not in sessioni._sessioni
++
++
++@pytest.mark.parametrize("token_noto", [True, False])
++def test_elimina_token_noto_o_ignoto_lo_rende_non_valido(sessioni, token_noto):
++    token = sessioni.crea("admin")[0] if token_noto else "ignoto"
++    sessioni.elimina(token)
++
++    assert sessioni.trova(token) is None
+diff --git a/tests/unit/test_catalogo.py b/tests/unit/test_catalogo.py
+new file mode 100644
+index 0000000..8d8b2af
+--- /dev/null
++++ b/tests/unit/test_catalogo.py
+@@ -0,0 +1,140 @@
++from datetime import UTC, date, datetime
++from unittest.mock import MagicMock
++from zoneinfo import ZoneInfo
++
++import pytest
++
++from app.domain.conteggi import Conteggi
++from app.domain.errors import Conflitto, NonTrovato
++from app.models import Attrezzatura, Persona, Prenotazione, Prestito, Riserva
++from app.pagination import ParametriPagina
++from app.schemas import DatiAttrezzatura
++from app.services import catalogo
++
++DATI = DatiAttrezzatura(codice="Prj-01", nome="Proiettore")
++
++
++def attrezzatura():
++    return Attrezzatura(id=7, codice="PRJ-01", nome="Vecchio", descrizione="d")
++
++
++def persona():
++    return Persona(id=4, nome="Anna", cognome="Verdi", email="a@b.it")
++
++
++def test_crea_codice_libero_aggiunge_l_attrezzatura_normalizzata(session):
++    session.scalar.return_value = None
++
++    assert catalogo.crea(session, DATI).codice_norm == "prj-01"
++
++
++def test_crea_codice_occupato_solleva_codice_duplicato(session):
++    session.scalar.return_value = 1
++
++    with pytest.raises(Conflitto) as errore:
++        catalogo.crea(session, DATI)
++
++    assert errore.value.code == "CODICE_DUPLICATO"
++
++
++def test_sostituisci_dati_nuovi_azzera_la_descrizione_omessa(session):
++    session.get.return_value = attrezzatura()
++    session.scalar.return_value = None
++
++    assert catalogo.sostituisci(session, 7, DATI).descrizione is None
++
++
++def test_sostituisci_verifica_del_codice_esclude_se_stessa(session):
++    session.get.return_value = attrezzatura()
++    session.scalar.return_value = None
++    catalogo.sostituisci(session, 7, DATI)
++
++    assert 7 in session.scalar.call_args.args[0].compile().params.values()
++
++
++@pytest.mark.parametrize(
++    "operazione",
++    [
++        lambda s: catalogo.sostituisci(s, 1, DATI),
++        lambda s: catalogo.elimina(s, 1),
++        lambda s: catalogo.dettaglio(s, 1, ZoneInfo("Europe/Rome")),
++    ],
++)
++def test_operazione_su_attrezzatura_inesistente_solleva_non_trovato(session, operazione):
++    session.get.return_value = None
++
++    with pytest.raises(NonTrovato):
++        operazione(session)
++
++
++@pytest.mark.parametrize(
++    "presenti, motivi",
++    [
++        ((True, False, False), ["HA_COPIE"]),
++        ((True, True, True), ["HA_COPIE", "HA_PRESTITI", "HA_PRENOTAZIONI"]),
++        ((False, False, True), ["HA_PRENOTAZIONI"]),
++    ],
++)
++def test_elimina_con_legami_riporta_tutti_i_motivi(session, presenti, motivi):
++    session.get.return_value = attrezzatura()
++    session.execute.return_value.one.return_value = presenti
++
++    with pytest.raises(Conflitto) as errore:
++        catalogo.elimina(session, 7)
++
++    assert [m["motivo"] for m in errore.value.details] == motivi
++
++
++def test_elimina_senza_legami_cancella(session):
++    session.get.return_value = da_eliminare = attrezzatura()
++    session.execute.return_value.one.return_value = (False, False, False)
++    catalogo.elimina(session, 7)
++
++    session.delete.assert_called_once_with(da_eliminare)
++
++
++def test_elenco_pagina_separa_in_attesa_dai_conteggi_delle_copie(session, monkeypatch):
++    monkeypatch.setattr(catalogo, "impagina", MagicMock(return_value={"items": [attrezzatura()], "total": 1}))
++    monkeypatch.setattr(
++        catalogo, "conteggi_attrezzature", MagicMock(return_value={7: Conteggi(3, 1, 1, 1, 2)})
++    )
++
++    voce = catalogo.elenco(session, "", ParametriPagina())["items"][0]
++
++    assert (voce["copie"], voce["in_attesa"]) == (
++        {"in_servizio": 3, "disponibili": 1, "in_prestito": 1, "riservate": 1}, 2,
++    )
++
++
++@pytest.fixture
++def dettaglio(session, monkeypatch):
++    session.get.return_value = attrezzatura()
++    monkeypatch.setattr(catalogo, "conteggi_attrezzature", MagicMock(return_value={7: Conteggi()}))
++    prestito = Prestito(id=120, copia_id=1, scadenza=date(2027, 1, 7))
++    riserva = Riserva(copia_id=2, ultimo_giorno=date(2026, 12, 26))
++    prenotazione = Prenotazione(id=55, creata_il=datetime(2026, 12, 22, 9, 15, tzinfo=UTC))
++    session.execute.side_effect = [
++        [(prestito, persona())],
++        [(riserva, persona())],
++        [(1, "A", "IN_PRESTITO", False), (2, "B", "RISERVATA", 0), (3, "C", "DISPONIBILE", 1)],
++        [(prenotazione, persona())],
++    ]
++    return catalogo.dettaglio(session, 7, ZoneInfo("Europe/Rome"))
++
++
++@pytest.mark.parametrize(
++    "indice, atteso",
++    [(0, (date(2027, 1, 7), 120, False)), (1, (date(2026, 12, 26), None, False)), (2, (None, None, True))],
++)
++def test_dettaglio_copia_per_stato_valorizza_scadenza_prestito_ed_eliminabilita(dettaglio, indice, atteso):
++    copia = dettaglio["copie"][indice]
++
++    assert (copia["scadenza"], copia["prestito_id"], copia["eliminabile"]) == atteso
++
++
++def test_dettaglio_coda_converte_l_istante_nel_fuso(dettaglio):
++    assert dettaglio["coda"][0]["creata_il"].isoformat() == "2026-12-22T10:15:00+01:00"
++
++
++def test_dettaglio_coda_numera_le_posizioni_da_uno(dettaglio):
++    assert dettaglio["coda"][0]["posizione"] == 1
+diff --git a/tests/unit/test_clock.py b/tests/unit/test_clock.py
+new file mode 100644
+index 0000000..27483bc
+--- /dev/null
++++ b/tests/unit/test_clock.py
+@@ -0,0 +1,33 @@
++from datetime import UTC, datetime, timedelta
++from zoneinfo import ZoneInfo
++
++import pytest
++
++from app.clock import Clock, FakeClock
++
++ROMA = ZoneInfo("Europe/Rome")
++
++
++def test_adesso_attraverso_il_cambio_ora_legale_misura_la_durata_reale():
++    clock = FakeClock(datetime(2026, 3, 29, 0, 30, tzinfo=UTC), ROMA)
++    prima = clock.adesso()
++    clock.avanza(timedelta(hours=1))
++
++    assert clock.adesso() - prima == timedelta(hours=1)
++
++
++def test_oggi_oltre_mezzanotte_locale_restituisce_il_giorno_del_fuso():
++    clock = FakeClock(datetime(2026, 12, 24, 23, 30, tzinfo=UTC), ROMA)
++
++    assert clock.oggi().isoformat() == "2026-12-25"
++
++
++def test_imposta_istante_senza_fuso_solleva_value_error():
++    with pytest.raises(ValueError):
++        FakeClock(datetime(2026, 12, 24, 12))
++
++
++def test_adesso_orologio_di_sistema_ha_l_offset_del_fuso():
++    adesso = Clock(ZoneInfo("Asia/Tokyo")).adesso()
++
++    assert adesso.utcoffset() == timedelta(hours=9)
+diff --git a/tests/unit/test_config.py b/tests/unit/test_config.py
+new file mode 100644
+index 0000000..3c85faa
+--- /dev/null
++++ b/tests/unit/test_config.py
+@@ -0,0 +1,87 @@
++from pathlib import Path
++
++import pytest
++
++from app.config import ConfigError, load_settings
++
++BASE = {"ADMIN_USERNAME": "admin", "ADMIN_PASSWORD": "segreta"}
++
++
++def test_load_settings_solo_credenziali_usa_i_default():
++    s = load_settings(BASE)
++
++    assert (
++        str(s.timezone), s.cookie_secure, s.session_idle_minutes,
++        s.session_max_hours, s.database_path,
++    ) == ("Europe/Rome", False, 30, 8, Path("/data/app.db"))
++
++
++def test_load_settings_valori_espliciti_li_applica():
++    s = load_settings(BASE | {
++        "APP_TIMEZONE": "Asia/Tokyo", "COOKIE_SECURE": " TRUE ",
++        "SESSION_IDLE_MINUTES": "5", "SESSION_MAX_HOURS": "2",
++        "DATABASE_PATH": "/x/db",
++    })
++
++    assert (
++        str(s.timezone), s.cookie_secure, s.session_idle_minutes,
++        s.session_max_hours, s.database_path,
++    ) == ("Asia/Tokyo", True, 5, 2, Path("/x/db"))
++
++
++def test_load_settings_username_con_spazi_li_rimuove():
++    assert load_settings(BASE | {"ADMIN_USERNAME": "  admin  "}).admin_username == "admin"
++
++
++def test_load_settings_password_non_compare_nel_repr():
++    assert "segreta" not in repr(load_settings(BASE))
++
++
++def test_load_settings_credenziale_da_file_rimuove_bom_e_a_capo(tmp_path):
++    file = tmp_path / "pw"
++    file.write_bytes(b"\xef\xbb\xbf da file \r\n")
++    env = {"ADMIN_USERNAME": "admin", "ADMIN_PASSWORD_FILE": str(file)}
++
++    assert load_settings(env).admin_password.get_secret_value() == " da file "
++
++
++@pytest.mark.parametrize("contenuto", [b"", b"\n", b"\xff\xfe\x00"])
++def test_load_settings_file_vuoto_o_non_utf8_solleva_config_error(tmp_path, contenuto):
++    file = tmp_path / "pw"
++    file.write_bytes(contenuto)
++
++    with pytest.raises(ConfigError):
++        load_settings({"ADMIN_USERNAME": "admin", "ADMIN_PASSWORD_FILE": str(file)})
++
++
++def test_load_settings_file_inesistente_non_rivela_il_percorso():
++    env = {"ADMIN_USERNAME": "admin", "ADMIN_PASSWORD_FILE": "/no/password-incollata"}
++
++    with pytest.raises(ConfigError) as errore:
++        load_settings(env)
++
++    assert "password-incollata" not in str(errore.value)
++
++
++def test_load_settings_durata_minima_di_uno_e_accettata():
++    assert load_settings(BASE | {"SESSION_IDLE_MINUTES": "1"}).session_idle_minutes == 1
++
++
++@pytest.mark.parametrize(
++    "modifiche",
++    [
++        {"ADMIN_USERNAME": ""},
++        {"ADMIN_USERNAME": "   "},
++        {"ADMIN_PASSWORD": ""},
++        {"ADMIN_PASSWORD_FILE": "/qualunque"},
++        {"APP_TIMEZONE": "Marte/Olympus"},
++        {"APP_TIMEZONE": "localtime"},
++        {"COOKIE_SECURE": "si"},
++        {"SESSION_IDLE_MINUTES": "0"},
++        {"SESSION_IDLE_MINUTES": "-1"},
++        {"SESSION_MAX_HOURS": "otto"},
++    ],
++)
++def test_load_settings_valore_non_valido_solleva_config_error(modifiche):
++    with pytest.raises(ConfigError):
++        load_settings(BASE | modifiche)
+diff --git a/tests/unit/test_copie.py b/tests/unit/test_copie.py
+new file mode 100644
+index 0000000..4fd00e0
+--- /dev/null
++++ b/tests/unit/test_copie.py
+@@ -0,0 +1,149 @@
++from datetime import date
++from unittest.mock import MagicMock
++
++import pytest
++
++from app.domain.copie import StatoCopia
++from app.domain.errors import Conflitto, NonTrovato
++from app.models import Copia, MotivoFine, PeriodoServizio, Prenotazione, Riserva
++from app.services import copie
++
++
++def copia():
++    return Copia(id=3, attrezzatura_id=7, codice_inventario="INV-3")
++
++
++@pytest.fixture
++def stato(monkeypatch):
++    finto = MagicMock(return_value=StatoCopia.DISPONIBILE)
++    monkeypatch.setattr(copie, "stato_copia", finto)
++    return finto
++
++
++@pytest.fixture
++def assegna(monkeypatch):
++    finto = MagicMock(return_value=None)
++    monkeypatch.setattr(copie, "assegna_copia_libera", finto)
++    return finto
++
++
++@pytest.fixture
++def ritira(monkeypatch):
++    finto = MagicMock(return_value=None)
++    monkeypatch.setattr(copie, "ritira_copia_riservata", finto)
++    return finto
++
++
++def test_aggiungi_attrezzatura_inesistente_solleva_non_trovato(session, oggi):
++    session.get.return_value = None
++
++    with pytest.raises(NonTrovato):
++        copie.aggiungi(session, 1, "X", oggi)
++
++
++def test_aggiungi_codice_occupato_solleva_duplicato(session, oggi):
++    session.scalar.return_value = 9
++
++    with pytest.raises(Conflitto) as errore:
++        copie.aggiungi(session, 7, "X", oggi)
++
++    assert errore.value.code == "CODICE_INVENTARIO_DUPLICATO"
++
++
++def test_aggiungi_copia_valida_apre_il_periodo_da_oggi(session, oggi, stato, assegna):
++    session.scalar.return_value = None
++    copie.aggiungi(session, 7, "X", oggi)
++
++    assert session.add.call_args_list[1].args[0].data_inizio == oggi
++
++
++def test_aggiungi_con_coda_descrive_la_riserva(session, oggi, stato, assegna):
++    session.scalar.return_value = None
++    assegna.return_value = Riserva(prenotazione_id=55, ultimo_giorno=date(2026, 12, 26))
++    session.get_one.return_value = Prenotazione(id=55, persona_id=12)
++
++    assert copie.aggiungi(session, 7, "X", oggi)["riserva"] == {
++        "prenotazione_id": 55, "persona_id": 12, "ultimo_giorno": date(2026, 12, 26),
++    }
++
++
++@pytest.mark.parametrize(
++    "stato_attuale, codice",
++    [
++        (StatoCopia.IN_PRESTITO, "COPIA_IN_PRESTITO"),
++        (StatoCopia.FUORI_SERVIZIO, "COPIA_GIA_FUORI_SERVIZIO"),
++    ],
++)
++def test_metti_fuori_servizio_stato_incompatibile_solleva_conflitto(session, oggi, stato, stato_attuale, codice):
++    session.get.return_value = copia()
++    stato.return_value = stato_attuale
++
++    with pytest.raises(Conflitto) as errore:
++        copie.metti_fuori_servizio(session, 3, oggi)
++
++    assert errore.value.code == codice
++
++
++def test_metti_fuori_servizio_copia_in_servizio_chiude_il_periodo_come_ritirata(session, oggi, stato, ritira):
++    session.get.return_value = copia()
++    periodo = PeriodoServizio()
++    session.scalars.return_value.one_or_none.return_value = periodo
++    copie.metti_fuori_servizio(session, 3, oggi)
++
++    assert (periodo.data_fine, periodo.motivo_fine) == (oggi, MotivoFine.RITIRATA)
++
++
++def test_riattiva_copia_in_servizio_solleva_conflitto(session, oggi):
++    session.get.return_value = copia()
++    session.scalars.return_value.one_or_none.return_value = PeriodoServizio()
++
++    with pytest.raises(Conflitto) as errore:
++        copie.riattiva(session, 3, oggi)
++
++    assert errore.value.code == "COPIA_GIA_IN_SERVIZIO"
++
++
++def test_riattiva_copia_ritirata_senza_coda_non_ha_riserva(session, oggi, stato, assegna):
++    session.get.return_value = copia()
++    session.scalars.return_value.one_or_none.return_value = None
++
++    assert copie.riattiva(session, 3, oggi)["riserva"] is None
++
++
++@pytest.mark.parametrize("storico", [[1, None], [None, 1]])
++def test_elimina_con_prestiti_o_riserve_solleva_non_eliminabile(session, storico):
++    session.get.return_value = copia()
++    session.scalar.side_effect = storico
++
++    with pytest.raises(Conflitto):
++        copie.elimina(session, 3)
++
++
++def test_elimina_senza_storico_cancella(session):
++    session.get.return_value = da_eliminare = copia()
++    session.scalar.return_value = None
++    copie.elimina(session, 3)
++
++    session.delete.assert_called_once_with(da_eliminare)
++
++
++def test_elimina_copia_inesistente_solleva_non_trovato(session):
++    session.get.return_value = None
++
++    with pytest.raises(NonTrovato):
++        copie.elimina(session, 3)
++
++
++def test_voci_elenco_piu_copie_conserva_l_ordine_richiesto(session):
++    pagina = [Copia(id=2, codice_inventario="B"), Copia(id=1, codice_inventario="A")]
++    session.execute.return_value = [(1, "DISPONIBILE", "att"), (2, "RISERVATA", "att")]
++
++    assert [v["stato"] for v in copie.voci_elenco(session, pagina)] == ["RISERVATA", "DISPONIBILE"]
++
++
++@pytest.mark.parametrize(
++    "argomenti, clausole",
++    [(("", None, None), 0), (("x", None, None), 1), (("x", 7, StatoCopia.DISPONIBILE), 3)],
++)
++def test_elenco_filtri_presenti_aggiunge_solo_le_condizioni_richieste(argomenti, clausole):
++    assert len(copie.elenco(*argomenti)._where_criteria) == clausole
+diff --git a/tests/unit/test_db.py b/tests/unit/test_db.py
+new file mode 100644
+index 0000000..e04e4a6
+--- /dev/null
++++ b/tests/unit/test_db.py
+@@ -0,0 +1,39 @@
++from unittest.mock import MagicMock
++
++import pytest
++from sqlalchemy import column
++from sqlalchemy.dialects import sqlite
++
++from app import db
++
++
++def test_contiene_testo_maiuscolo_confronta_in_casefold():
++    espressione = db.contiene(column("nome"), "STRAßE")
++
++    assert "strasse" in espressione.compile(dialect=sqlite.dialect()).params.values()
++
++
++@pytest.mark.parametrize("valore, atteso", [("ÀBC", "àbc"), (None, None)])
++def test_casefold_valore_o_null_restituisce_il_normalizzato(valore, atteso):
++    assert db._casefold(valore) == atteso
++
++
++def test_configura_connessione_nuova_disattiva_il_begin_implicito():
++    connessione = MagicMock()
++    db._configura_connessione(connessione, None)
++
++    assert connessione.isolation_level is None
++
++
++def test_configura_connessione_nuova_abilita_le_chiavi_esterne():
++    connessione = MagicMock()
++    db._configura_connessione(connessione, None)
++
++    connessione.execute.assert_called_once_with("PRAGMA foreign_keys = ON")
++
++
++def test_begin_immediate_inizio_transazione_emette_begin_immediate():
++    connessione = MagicMock()
++    db._begin_immediate(connessione)
++
++    connessione.exec_driver_sql.assert_called_once_with("BEGIN IMMEDIATE")
+diff --git a/tests/unit/test_domain.py b/tests/unit/test_domain.py
+new file mode 100644
+index 0000000..7e562cd
+--- /dev/null
++++ b/tests/unit/test_domain.py
+@@ -0,0 +1,173 @@
++from datetime import date, timedelta
++from types import SimpleNamespace
++from unittest.mock import MagicMock
++
++import pytest
++
++from app.domain import idoneita as mod_idoneita
++from app.domain.coda import posizione_in_coda
++from app.domain.conteggi import Conteggi, conteggi_attrezzature
++from app.domain.copie import StatoCopia, stato_copia
++from app.domain.idoneita import Motivo, MotivoNonIdoneita, idoneita
++from app.domain.prestiti import (
++    MotivoNonRinnovabile,
++    blocco_fino_al,
++    giorni_ritardo,
++    motivo_non_rinnovabile,
++    prestito_scaduto,
++)
++from app.domain.utilizzo import giorni_unione, tasso_percentuale
++
++OGGI = date(2026, 3, 13)
++
++
++def prestito(scadenza, restituito=None, rinnovato=False):
++    return SimpleNamespace(scadenza=scadenza, data_restituzione=restituito, rinnovato=rinnovato)
++
++
++def d(giorno):
++    return date(2026, 3, giorno)
++
++
++@pytest.mark.parametrize(
++    "p, atteso",
++    [(prestito(d(12)), True), (prestito(d(13)), False), (prestito(d(1), restituito=d(5)), False)],
++)
++def test_prestito_scaduto_secondo_scadenza_e_restituzione(p, atteso):
++    assert prestito_scaduto(p, OGGI) is atteso
++
++
++@pytest.mark.parametrize(
++    "p, atteso",
++    [
++        (prestito(d(10)), 3),
++        (prestito(d(20)), 0),
++        (prestito(d(10), restituito=d(11)), 1),
++        (prestito(d(10), restituito=d(8)), 0),
++    ],
++)
++def test_giorni_ritardo_attivo_o_restituito_non_e_mai_negativo(p, atteso):
++    assert giorni_ritardo(p, OGGI) == atteso
++
++
++@pytest.mark.parametrize(
++    "p, prenotate, atteso",
++    [
++        (prestito(d(1), restituito=d(2), rinnovato=True), True, MotivoNonRinnovabile.PRESTITO_NON_ATTIVO),
++        (prestito(d(1), rinnovato=True), True, MotivoNonRinnovabile.GIA_RINNOVATO),
++        (prestito(d(1)), True, MotivoNonRinnovabile.PRESTITO_SCADUTO),
++        (prestito(d(13)), True, MotivoNonRinnovabile.PRENOTAZIONI_APERTE),
++        (prestito(d(13)), False, None),
++    ],
++)
++def test_motivo_non_rinnovabile_con_piu_impedimenti_vale_il_primo(p, prenotate, atteso):
++    assert motivo_non_rinnovabile(p, OGGI, prenotate) == atteso
++
++
++@pytest.mark.parametrize(
++    "restituiti, atteso",
++    [
++        ([], None),
++        ([prestito(d(10), d(13))], d(16)),
++        # Non si sommano: vale il termine più lontano.
++        ([prestito(d(10), d(13)), prestito(d(1), d(12))], d(23)),
++        ([prestito(d(5), d(9))], d(13)),
++        ([prestito(d(5), d(8))], None),
++    ],
++)
++def test_blocco_fino_al_dai_ritardi_restituisce_il_termine_attivo(session, restituiti, atteso):
++    session.scalars.return_value = restituiti
++
++    assert blocco_fino_al(session, 1, OGGI) == atteso
++
++
++@pytest.fixture
++def valuta(session, monkeypatch):
++    def _valuta(attiva=True, prestiti=(), blocco=None):
++        session.scalars.return_value.all.return_value = list(prestiti)
++        monkeypatch.setattr(mod_idoneita, "blocco_fino_al", MagicMock(return_value=blocco))
++        return idoneita(session, SimpleNamespace(id=1, attiva=attiva), OGGI)
++
++    return _valuta
++
++
++def test_idoneita_nessun_impedimento_e_idonea(valuta):
++    assert valuta(prestiti=[prestito(d(20))] * 2).idonea
++
++
++def test_idoneita_tutte_le_condizioni_violate_riporta_tutti_i_motivi(valuta):
++    esito = valuta(attiva=False, prestiti=[prestito(d(1))] * 3, blocco=d(20))
++
++    assert [m.motivo for m in esito.motivi] == list(MotivoNonIdoneita)
++
++
++@pytest.mark.parametrize(
++    "motivo, atteso",
++    [
++        (Motivo(MotivoNonIdoneita.DISATTIVATA), {"motivo": "DISATTIVATA"}),
++        (Motivo(MotivoNonIdoneita.BLOCCATA, d(16)), {"motivo": "BLOCCATA", "fino_al": "2026-03-16"}),
++    ],
++)
++def test_motivo_come_dict_include_fino_al_solo_se_valorizzato(motivo, atteso):
++    assert motivo.come_dict() == atteso
++
++
++@pytest.mark.parametrize(
++    "intervalli, atteso",
++    [
++        ([], 0),
++        ([(d(1), d(1))], 1),
++        ([(d(1), d(5)), (d(5), d(8))], 8),
++        ([(d(1), d(10)), (d(2), d(3))], 10),
++        ([(d(8), d(9)), (d(1), d(2))], 4),
++        ([(date(2025, 1, 1), date(2027, 1, 1))], 31),
++        ([(date(2026, 4, 1), date(2026, 4, 2))], 0),
++    ],
++)
++def test_giorni_unione_intervalli_conta_ogni_giorno_una_volta(intervalli, atteso):
++    assert giorni_unione(intervalli, d(1), d(31)) == atteso
++
++
++def test_giorni_unione_estremo_massimo_di_date_non_va_in_overflow():
++    assert giorni_unione([(date.max, date.max)], date.max - timedelta(days=1), date.max) == 1
++
++
++@pytest.mark.parametrize(
++    "prestito_, servizio, atteso",
++    [(0, 10, 0.0), (8, 24, 33.3), (1, 16, 6.3), (1, 8, 12.5), (10, 10, 100.0)],
++)
++def test_tasso_percentuale_arrotonda_il_mezzo_per_eccesso(prestito_, servizio, atteso):
++    assert tasso_percentuale(prestito_, servizio) == atteso
++
++
++def test_conteggi_attrezzature_per_stato_esclude_i_fuori_servizio(session):
++    per_stato = [
++        (1, StatoCopia.DISPONIBILE, 2), (1, StatoCopia.IN_PRESTITO, 3),
++        (1, StatoCopia.RISERVATA, 1), (1, StatoCopia.FUORI_SERVIZIO, 7),
++    ]
++    in_attesa = MagicMock()
++    in_attesa.all.return_value = [(1, 4)]
++    session.execute.side_effect = [per_stato, in_attesa]
++
++    assert conteggi_attrezzature(session, [1])[1] == Conteggi(6, 2, 3, 1, 4)
++
++
++def test_conteggi_attrezzature_senza_copie_restituisce_zeri(session):
++    vuoto = MagicMock()
++    vuoto.all.return_value = []
++    session.execute.side_effect = [[], vuoto]
++
++    assert conteggi_attrezzature(session, [9]) == {9: Conteggi()}
++
++
++@pytest.mark.parametrize("righe, atteso", [([(5, 2)], 2), ([], None)])
++def test_posizione_in_coda_presente_o_assente(session, righe, atteso):
++    session.execute.return_value.all.return_value = righe
++
++    assert posizione_in_coda(session, 5) == atteso
++
++
++def test_stato_copia_valore_dal_database_restituisce_l_enum(session):
++    session.execute.return_value.scalar_one.return_value = "RISERVATA"
++
++    assert stato_copia(session, 1) is StatoCopia.RISERVATA
+diff --git a/tests/unit/test_errors.py b/tests/unit/test_errors.py
+new file mode 100644
+index 0000000..c9598ca
+--- /dev/null
++++ b/tests/unit/test_errors.py
+@@ -0,0 +1,67 @@
++import json
++
++import pytest
++from starlette.exceptions import HTTPException
++
++from app import errors
++from app.domain.errors import Conflitto, NonTrovato, RegolaViolata
++from tests.unit.conftest import esegui_coroutine
++
++
++def corpo(risposta):
++    return json.loads(risposta.body)["error"]
++
++
++@pytest.mark.parametrize("classe, stato", [(NonTrovato, 404), (Conflitto, 409), (RegolaViolata, 422)])
++def test_errore_dominio_per_tipo_restituisce_lo_stato_http(classe, stato):
++    risposta = esegui_coroutine(errors._errore_dominio(None, classe("X", "m")))
++
++    assert risposta.status_code == stato
++
++
++@pytest.mark.parametrize("dettagli", [None, []])
++def test_risposta_errore_senza_dettagli_omette_la_chiave(dettagli):
++    risposta = errors.risposta_errore(400, "X", "m", dettagli)
++
++    assert corpo(risposta) == {"code": "X", "message": "m"}
++
++
++@pytest.mark.parametrize(
++    "voce, atteso",
++    [
++        ({"type": "missing", "loc": ("body", "nome")}, ("nome", "Campo obbligatorio mancante")),
++        ({"type": "json_invalid", "loc": ("body", 17)}, ("body", "JSON non valido")),
++        ({"type": "missing", "loc": ("body", "a", 0)}, ("a.0", "Campo obbligatorio mancante")),
++        (
++            {"type": "string_too_long", "loc": ("body", "x"), "ctx": {"max_length": 5}},
++            ("x", "Lunghezza massima: 5"),
++        ),
++        ({"type": "sconosciuto", "loc": ("query", "q")}, ("q", "Valore non valido")),
++    ],
++)
++def test_dettaglio_validazione_per_tipo_di_errore_produce_campo_e_motivo(voce, atteso):
++    dettaglio = errors.dettaglio_validazione(voce)
++
++    assert (dettaglio["campo"], dettaglio["motivo"]) == atteso
++
++
++@pytest.mark.parametrize(
++    "stato, codice",
++    [(400, "VALIDAZIONE"), (404, "NON_TROVATO"), (405, "METODO_NON_CONSENTITO"), (418, "ERRORE_HTTP")],
++)
++def test_errore_http_per_stato_restituisce_il_codice(stato, codice):
++    risposta = esegui_coroutine(errors._errore_http(None, HTTPException(stato)))
++
++    assert corpo(risposta)["code"] == codice
++
++
++def test_errore_interno_eccezione_qualsiasi_non_espone_dettagli():
++    risposta = esegui_coroutine(errors._errore_interno(None, RuntimeError("segreto")))
++
++    assert b"segreto" not in risposta.body
++
++
++def test_troppi_tentativi_attesa_residua_imposta_retry_after():
++    risposta = esegui_coroutine(errors._troppi_tentativi(None, errors.TroppiTentativi(42)))
++
++    assert risposta.headers["Retry-After"] == "42"
+diff --git a/tests/unit/test_importazione.py b/tests/unit/test_importazione.py
+new file mode 100644
+index 0000000..4fbf806
+--- /dev/null
++++ b/tests/unit/test_importazione.py
+@@ -0,0 +1,121 @@
++from unittest.mock import MagicMock
++
++import pytest
++
++from app.domain.errors import RegolaViolata
++from app.services import importazione
++
++INTESTAZIONE = "codice_attrezzatura,nome,descrizione,codice_inventario\n"
++
++
++def csv(*righe):
++    return (INTESTAZIONE + "".join(r + "\n" for r in righe)).encode()
++
++
++@pytest.fixture
++def db(session):
++    """Catalogo vuoto; `flush` non assegna id, non servono senza code."""
++    session.execute.return_value.all.return_value = []
++    session.scalars.return_value = []
++    return session
++
++
++def errori(db, contenuto, oggi):
++    with pytest.raises(RegolaViolata) as errore:
++        importazione.importa(db, contenuto, oggi)
++    return [(e["riga"], e["campo"]) for e in errore.value.details]
++
++
++@pytest.mark.parametrize(
++    "contenuto, atteso",
++    [
++        (b"\xff\xfe", [(1, "file")]),
++        (b"", [(1, "intestazione")]),
++        (b"nome,codice\n", [(1, "intestazione")]),
++        (b'"aperto', [(1, "riga")]),
++    ],
++)
++def test_importa_file_illeggibile_segnala_l_errore(db, oggi, contenuto, atteso):
++    assert errori(db, contenuto, oggi) == atteso
++
++
++def test_importa_oltre_il_limite_di_righe_segnala_la_prima_eccedente(db, oggi):
++    contenuto = csv(*[f"A,n,,I{i}" for i in range(importazione.MASSIMO_RIGHE + 1)])
++
++    assert errori(db, contenuto, oggi) == [(5002, "file")]
++
++
++@pytest.mark.parametrize(
++    "righe, atteso",
++    [
++        (["A,n,"], [(2, "riga")]),
++        (["", "A,n,,I"], [(2, "riga")]),
++        ([",,,"+"x"], [(2, "codice_attrezzatura"), (2, "nome")]),
++        (["A,n,,"], [(2, "codice_inventario")]),
++        (["A,n,,I", "a,altro,,J"], [(3, "nome")]),
++        (["A,n,d,I", "A,n,,J"], [(3, "descrizione")]),
++        (["A,n,,I", "A,n,,i"], [(3, "codice_inventario")]),
++        # Errori di riga precedenti all'errore di sintassi restano elencati.
++        (["A,,,I", '"aperto'], [(2, "nome"), (3, "riga")]),
++    ],
++)
++def test_importa_righe_non_valide_elenca_riga_e_campo(db, oggi, righe, atteso):
++    assert errori(db, csv(*righe), oggi) == atteso
++
++
++def test_importa_con_errori_non_scrive_nulla(db, oggi):
++    errori(db, csv("A,n,,I", "B,,,J"), oggi)
++
++    db.add_all.assert_not_called()
++
++
++def test_importa_codice_inventario_gia_in_catalogo_lo_segnala(db, oggi):
++    db.scalars.return_value = ["inv"]
++
++    assert errori(db, csv("A,n,,INV"), oggi) == [(2, "codice_inventario")]
++
++
++def test_importa_attrezzatura_esistente_ignora_nome_diverso_tra_righe(db, oggi):
++    db.execute.return_value.all.return_value = [("a", 1)]
++
++    esito = importazione.importa(db, csv("A,n,,I", "A,altro,,J"), oggi)
++
++    assert esito == {"attrezzature_create": 0, "copie_create": 2, "riserve_assegnate": 0}
++
++
++@pytest.mark.parametrize(
++    "contenuto, copie",
++    [
++        (INTESTAZIONE.encode(), 0),
++        (b"\xef\xbb\xbf" + csv("A,n,,I"), 1),
++        (csv("A,n,,I", "", ",,,", "  "), 1),
++        (csv('A,n,"riga\nsu due",I', "A,n,\"riga\nsu due\",J"), 2),
++    ],
++)
++def test_importa_file_valido_con_varianti_di_formato_conta_le_copie(db, oggi, contenuto, copie):
++    assert importazione.importa(db, contenuto, oggi)["copie_create"] == copie
++
++
++def test_importa_al_limite_esatto_di_righe_importa_tutte_le_copie(db, oggi):
++    contenuto = csv(*[f"A,n,,I{i}" for i in range(5000)])
++
++    assert importazione.importa(db, contenuto, oggi)["copie_create"] == 5000
++
++
++def test_assegna_riserve_con_coda_restituisce_il_numero_di_riserve(db, oggi, monkeypatch):
++    monkeypatch.setattr(importazione, "assegna_copia_libera", MagicMock(return_value="riserva"))
++    db.scalars.return_value = [1]
++    copie = [MagicMock(attrezzatura_id=i) for i in (1, 1, 2)]
++
++    assert importazione._assegna_riserve(db, copie, oggi) == 2
++
++
++def test_assegna_riserve_coda_esaurita_non_ritenta_le_altre_copie(db, oggi, monkeypatch):
++    assegna = MagicMock(side_effect=["riserva", None])
++    monkeypatch.setattr(importazione, "assegna_copia_libera", assegna)
++    db.scalars.return_value = [1]
++    copie = [MagicMock(attrezzatura_id=i) for i in (1, 1, 1, 2)]
++
++    importazione._assegna_riserve(db, copie, oggi)
++
++    assert [c.args[1] for c in assegna.call_args_list] == copie[:2]
+diff --git a/tests/unit/test_importazioni_upload.py b/tests/unit/test_importazioni_upload.py
+new file mode 100644
+index 0000000..9cc70d0
+--- /dev/null
++++ b/tests/unit/test_importazioni_upload.py
+@@ -0,0 +1,61 @@
++"""Ricezione del file CSV: controlli che precedono il servizio."""
++
++
++import pytest
++from fastapi.exceptions import RequestValidationError
++from starlette.requests import Request
++
++from app.errors import FileTroppoGrande, TipoNonSupportato
++from app.routers import importazioni
++from tests.unit.conftest import esegui_coroutine
++
++CONFINE = "XYZ"
++MULTIPART = f"multipart/form-data; boundary={CONFINE}"
++
++
++def parte(nome, contenuto=b"x", filename="c.csv"):
++    file = f'; filename="{filename}"' if filename else ""
++    testa = f'--{CONFINE}\r\nContent-Disposition: form-data; name="{nome}"{file}\r\n\r\n'
++    return testa.encode() + contenuto + b"\r\n"
++
++
++def ricevi(*parti, tipo=MULTIPART):
++    corpo = b"".join(parti) + f"--{CONFINE}--\r\n".encode()
++
++    async def receive():
++        return {"type": "http.request", "body": corpo, "more_body": False}
++
++    scope = {"type": "http", "method": "POST", "headers": [(b"content-type", tipo.encode())]}
++    return esegui_coroutine(importazioni._file_caricato(Request(scope, receive)))
++
++
++def test_file_caricato_campo_file_restituisce_il_contenuto():
++    assert ricevi(parte("file", b"a,b")) == b"a,b"
++
++
++def test_file_caricato_tipo_non_multipart_solleva_tipo_non_supportato():
++    with pytest.raises(TipoNonSupportato):
++        ricevi(tipo="application/json")
++
++
++@pytest.mark.parametrize(
++    "parti",
++    [
++        [],
++        [parte("altro")],
++        [parte("file"), parte("file")],
++        [parte("file", filename=None)],
++    ],
++)
++def test_file_caricato_campi_errati_solleva_errore_di_validazione(parti):
++    with pytest.raises(RequestValidationError):
++        ricevi(*parti)
++
++
++@pytest.mark.parametrize(
++    "dimensione",
++    [importazioni.DIMENSIONE_MASSIMA + 1, importazioni._CORPO_MASSIMO + 1],
++)
++def test_file_caricato_oltre_il_limite_solleva_file_troppo_grande(dimensione):
++    with pytest.raises(FileTroppoGrande):
++        ricevi(parte("file", b"x" * dimensione))
+diff --git a/tests/unit/test_persone.py b/tests/unit/test_persone.py
+new file mode 100644
+index 0000000..212234b
+--- /dev/null
++++ b/tests/unit/test_persone.py
+@@ -0,0 +1,170 @@
++from datetime import date
++from types import SimpleNamespace
++from unittest.mock import MagicMock
++
++import pytest
++
++from app.domain.errors import Conflitto, NonTrovato
++from app.domain.idoneita import Idoneita
++from app.models import Persona, Prenotazione, Prestito, StatoPrenotazione
++from app.services import persone
++
++
++def persona(attiva=True):
++    return Persona(id=4, nome="Anna", cognome="Verdi", email="a@b.it", attiva=attiva)
++
++
++@pytest.mark.parametrize(
++    "operazione",
++    [
++        lambda s: persone.scheda(s, 1, date(2026, 1, 1)),
++        lambda s: persone.storico(s, 1),
++        lambda s: persone.modifica(s, 1, "a", "b", "c@d.it"),
++        lambda s: persone.disattiva(s, 1, date(2026, 1, 1)),
++        lambda s: persone.riattiva(s, 1),
++        lambda s: persone.elimina(s, 1),
++    ],
++)
++def test_operazione_su_persona_inesistente_solleva_non_trovato(session, operazione):
++    session.get.return_value = None
++
++    with pytest.raises(NonTrovato):
++        operazione(session)
++
++
++def test_crea_email_libera_normalizza_l_email(session):
++    session.scalar.return_value = None
++
++    assert persone.crea(session, "A", "B", "A@B.IT").email_norm == "a@b.it"
++
++
++@pytest.mark.parametrize(
++    "operazione",
++    [
++        lambda s: persone.crea(s, "a", "b", "c@d.it"),
++        lambda s: persone.modifica(s, 4, "a", "b", "c@d.it"),
++    ],
++)
++def test_email_occupata_solleva_email_duplicata(session, operazione):
++    session.get.return_value = persona()
++    session.scalar.return_value = 9
++
++    with pytest.raises(Conflitto) as errore:
++        operazione(session)
++
++    assert errore.value.code == "EMAIL_DUPLICATA"
++
++
++def test_modifica_dati_validi_aggiorna_l_anagrafica(session):
++    session.get.return_value = persona()
++    session.scalar.return_value = None
++    esito = persone.modifica(session, 4, "N", "C", "n@c.it")
++
++    assert (esito.nome, esito.cognome, esito.email) == ("N", "C", "n@c.it")
++
++
++@pytest.mark.parametrize(
++    "attiva, prestito_attivo, codice",
++    [(False, None, "PERSONA_GIA_DISATTIVATA"), (True, 1, "PERSONA_CON_PRESTITI_ATTIVI")],
++)
++def test_disattiva_precondizione_violata_solleva_conflitto(session, oggi, attiva, prestito_attivo, codice):
++    session.get.return_value = persona(attiva)
++    session.scalar.return_value = prestito_attivo
++
++    with pytest.raises(Conflitto) as errore:
++        persone.disattiva(session, 4, oggi)
++
++    assert errore.value.code == codice
++
++
++def test_disattiva_con_prenotazioni_aperte_le_annulla_tutte(session, oggi, monkeypatch):
++    chiudi = MagicMock()
++    monkeypatch.setattr(persone.riserve, "chiudi_prenotazione", chiudi)
++    session.get.return_value = persona()
++    session.scalar.return_value = None
++    aperte = [Prenotazione(id=1), Prenotazione(id=2)]
++    session.scalars.return_value.all.return_value = aperte
++    persone.disattiva(session, 4, oggi)
++
++    assert [c.args[1:] for c in chiudi.call_args_list] == [
++        (p, StatoPrenotazione.ANNULLATA, oggi) for p in aperte
++    ]
++
++
++def test_disattiva_persona_senza_prestiti_la_rende_non_attiva(session, oggi):
++    session.get.return_value = da_disattivare = persona()
++    session.scalar.return_value = None
++    session.scalars.return_value.all.return_value = []
++    persone.disattiva(session, 4, oggi)
++
++    assert da_disattivare.attiva is False
++
++
++def test_riattiva_persona_attiva_solleva_conflitto(session):
++    session.get.return_value = persona()
++
++    with pytest.raises(Conflitto):
++        persone.riattiva(session, 4)
++
++
++def test_riattiva_persona_disattivata_la_riattiva(session):
++    session.get.return_value = persona(attiva=False)
++
++    assert persone.riattiva(session, 4).attiva is True
++
++
++@pytest.mark.parametrize("storico", [[1, None], [None, 1]])
++def test_elimina_con_prestiti_o_prenotazioni_solleva_conflitto(session, storico):
++    session.get.return_value = persona()
++    session.scalar.side_effect = storico
++
++    with pytest.raises(Conflitto):
++        persone.elimina(session, 4)
++
++
++def test_elimina_senza_storico_cancella(session):
++    session.get.return_value = da_eliminare = persona()
++    session.scalar.return_value = None
++    persone.elimina(session, 4)
++
++    session.delete.assert_called_once_with(da_eliminare)
++
++
++@pytest.fixture
++def scheda(session, monkeypatch, oggi):
++    monkeypatch.setattr(persone, "idoneita", MagicMock(return_value=Idoneita(())))
++    monkeypatch.setattr(persone, "posizioni_in_coda", MagicMock(return_value={60: 2}))
++    session.get.return_value = persona()
++    prestito = Prestito(id=98, data_inizio=date(2026, 12, 7), scadenza=date(2026, 12, 21), rinnovato=False)
++    prenotazioni = MagicMock()
++    prenotazioni.all.return_value = [
++        SimpleNamespace(id=60, nome="Foto", stato="IN_ATTESA", ultimo_giorno=None),
++        SimpleNamespace(id=61, nome="Tablet", stato="RISERVATA", ultimo_giorno=oggi),
++    ]
++    session.execute.side_effect = [[(prestito, "INV", "Proiettore")], prenotazioni]
++    return persone.scheda(session, 4, oggi)
++
++
++def test_scheda_prestito_oltre_scadenza_e_marcato_scaduto_con_ritardo(scheda):
++    voce = scheda["prestiti_attivi"][0]
++
++    assert (voce["scaduto"], voce["giorni_ritardo"]) == (True, 3)
++
++
++def test_scheda_prenotazioni_hanno_posizione_solo_se_in_attesa(scheda):
++    assert [p["posizione"] for p in scheda["prenotazioni_aperte"]] == [2, None]
++
++
++def test_voci_storico_prestito_restituito_fissa_il_ritardo_alla_restituzione(session, oggi):
++    prestito = Prestito(
++        id=80, copia_id=1, data_inizio=date(2026, 11, 25), scadenza=date(2026, 12, 9),
++        data_restituzione=date(2026, 12, 19), esito="REGOLARE",
++    )
++    session.execute.return_value = [(1, "INV", "Tablet")]
++
++    assert persone.voci_storico(session, [prestito], oggi)[0]["giorni_ritardo"] == 10
++
++
++@pytest.mark.parametrize("q, attiva, clausole", [("", None, 0), ("x", None, 1), ("x", False, 2)])
++def test_elenco_filtri_presenti_aggiunge_solo_le_condizioni_richieste(q, attiva, clausole):
++    assert len(persone.elenco(q, attiva)._where_criteria) == clausole
+diff --git a/tests/unit/test_prenotazioni.py b/tests/unit/test_prenotazioni.py
+new file mode 100644
+index 0000000..0c2867e
+--- /dev/null
++++ b/tests/unit/test_prenotazioni.py
+@@ -0,0 +1,112 @@
++from datetime import UTC, datetime
++from unittest.mock import MagicMock
++
++import pytest
++
++from app.domain.conteggi import Conteggi
++from app.domain.errors import Conflitto, NonTrovato
++from app.models import Persona, Prenotazione, Riserva, StatoPrenotazione
++from app.services import prenotazioni
++
++ADESSO = datetime(2026, 12, 24, 10, tzinfo=UTC)
++SENZA_DISPONIBILI = Conteggi(in_servizio=1, in_prestito=1)
++
++
++@pytest.fixture
++def conteggi(monkeypatch):
++    finto = MagicMock(return_value={7: SENZA_DISPONIBILI})
++    monkeypatch.setattr(prenotazioni, "conteggi_attrezzature", finto)
++    monkeypatch.setattr(prenotazioni, "posizione_in_coda", MagicMock(return_value=1))
++    return finto
++
++
++@pytest.mark.parametrize(
++    "trovati, codice",
++    [([None], "PERSONA_NON_TROVATA"), ([Persona(id=1), None], "ATTREZZATURA_NON_TROVATA")],
++)
++def test_crea_risorsa_inesistente_solleva_non_trovato(session, trovati, codice):
++    session.get.side_effect = trovati
++
++    with pytest.raises(NonTrovato) as errore:
++        prenotazioni.crea(session, 1, 7, ADESSO)
++
++    assert errore.value.code == codice
++
++
++@pytest.mark.parametrize(
++    "attiva, stato, scalari, codice",
++    [
++        # Con più impedimenti vale il primo della specifica.
++        (False, Conteggi(), [1, 1], "PERSONA_DISATTIVATA"),
++        (True, Conteggi(), [1, 1], "NESSUNA_COPIA_IN_SERVIZIO"),
++        (True, Conteggi(in_servizio=1, disponibili=1), [1, 1], "COPIE_DISPONIBILI"),
++        (True, SENZA_DISPONIBILI, [1, 1], "PRENOTAZIONE_GIA_APERTA"),
++        (True, SENZA_DISPONIBILI, [None, 1], "PRESTITO_GIA_ATTIVO"),
++    ],
++)
++def test_crea_precondizione_violata_solleva_il_conflitto(session, conteggi, attiva, stato, scalari, codice):
++    session.get.return_value = Persona(id=1, attiva=attiva)
++    conteggi.return_value = {7: stato}
++    session.scalar.side_effect = scalari
++
++    with pytest.raises(Conflitto) as errore:
++        prenotazioni.crea(session, 1, 7, ADESSO)
++
++    assert errore.value.code == codice
++
++
++def test_crea_precondizioni_soddisfatte_mette_in_coda(session, conteggi):
++    session.get.return_value = Persona(id=1, attiva=True)
++    session.scalar.return_value = None
++    esito = prenotazioni.crea(session, 1, 7, ADESSO)
++
++    assert (esito["stato"], esito["posizione"], esito["creata_il"]) == (
++        StatoPrenotazione.IN_ATTESA, 1, ADESSO,
++    )
++
++
++@pytest.mark.parametrize(
++    "trovata, eccezione",
++    [
++        (None, NonTrovato),
++        (Prenotazione(stato=StatoPrenotazione.EVASA), Conflitto),
++        (Prenotazione(stato=StatoPrenotazione.SCADUTA), Conflitto),
++        (Prenotazione(stato=StatoPrenotazione.ANNULLATA), Conflitto),
++    ],
++)
++def test_annulla_prenotazione_assente_o_chiusa_solleva_errore(session, oggi, trovata, eccezione):
++    session.get.return_value = trovata
++
++    with pytest.raises(eccezione):
++        prenotazioni.annulla(session, 1, oggi)
++
++
++@pytest.fixture
++def chiudi(monkeypatch, session):
++    finto = MagicMock(return_value=None)
++    monkeypatch.setattr(prenotazioni.riserve, "chiudi_prenotazione", finto)
++    session.get.return_value = Prenotazione(id=55, stato=StatoPrenotazione.RISERVATA)
++    return finto
++
++
++def test_annulla_senza_subentrante_restituisce_riserva_successiva_nulla(session, oggi, chiudi):
++    assert prenotazioni.annulla(session, 55, oggi)["riserva_successiva"] is None
++
++
++def test_annulla_con_subentrante_descrive_la_nuova_riserva(session, oggi, chiudi):
++    chiudi.return_value = Riserva(prenotazione_id=57, copia_id=32, ultimo_giorno=oggi)
++    session.get_one.return_value = Prenotazione(id=57, persona_id=14)
++
++    assert prenotazioni.annulla(session, 55, oggi)["riserva_successiva"] == {
++        "prenotazione_id": 57, "persona_id": 14, "copia_id": 32, "ultimo_giorno": oggi,
++    }
++
++
++def test_voci_riserve_piu_riserve_conserva_l_ordine_richiesto(session, oggi):
++    attive = [
++        Riserva(id=2, prenotazione_id=20, data_assegnazione=oggi, ultimo_giorno=oggi),
++        Riserva(id=1, prenotazione_id=10, data_assegnazione=oggi, ultimo_giorno=oggi),
++    ]
++    session.execute.return_value = [(1, "p1", "a", "c"), (2, "p2", "a", "c")]
++
++    assert [v["persona"] for v in prenotazioni.voci_riserve(session, attive)] == ["p2", "p1"]
+diff --git a/tests/unit/test_prestiti.py b/tests/unit/test_prestiti.py
+new file mode 100644
+index 0000000..eb73995
+--- /dev/null
++++ b/tests/unit/test_prestiti.py
+@@ -0,0 +1,241 @@
++from datetime import date, timedelta
++from unittest.mock import MagicMock
++
++import pytest
++
++from app.domain.copie import StatoCopia
++from app.domain.errors import Conflitto, NonTrovato
++from app.domain.idoneita import Idoneita, Motivo, MotivoNonIdoneita
++from app.models import (
++    Attrezzatura,
++    Copia,
++    EsitoPrestito,
++    MotivoFine,
++    PeriodoServizio,
++    Persona,
++    Prenotazione,
++    Prestito,
++    Riserva,
++    StatoPrenotazione,
++)
++from app.services import prestiti
++
++
++def copia():
++    return Copia(id=3, attrezzatura_id=7, codice_inventario="INV")
++
++
++@pytest.fixture
++def finti(monkeypatch):
++    """Collaboratori del servizio, di default sul percorso felice."""
++    m = MagicMock()
++    m.idoneita.return_value = Idoneita(())
++    m.stato_copia.return_value = StatoCopia.DISPONIBILE
++    m.riserve.assegna_copia_libera.return_value = None
++    m.blocco_fino_al.return_value = None
++    for nome in ("idoneita", "stato_copia", "riserve", "blocco_fino_al"):
++        monkeypatch.setattr(prestiti, nome, getattr(m, nome))
++    return m
++
++
++@pytest.fixture
++def db(session):
++    session.get.side_effect = [Persona(id=1), copia()]
++    session.scalars.return_value.one_or_none.return_value = None
++    return session
++
++
++@pytest.mark.parametrize(
++    "trovati, codice",
++    [([None], "PERSONA_NON_TROVATA"), ([Persona(id=1), None], "COPIA_NON_TROVATA")],
++)
++def test_registra_risorsa_inesistente_solleva_non_trovato(session, oggi, trovati, codice):
++    session.get.side_effect = trovati
++
++    with pytest.raises(NonTrovato) as errore:
++        prestiti.registra(session, 1, 3, oggi)
++
++    assert errore.value.code == codice
++
++
++def test_registra_persona_non_idonea_riporta_i_motivi(db, oggi, finti):
++    finti.idoneita.return_value = Idoneita((Motivo(MotivoNonIdoneita.LIMITE_RAGGIUNTO),))
++
++    with pytest.raises(Conflitto) as errore:
++        prestiti.registra(db, 1, 3, oggi)
++
++    assert errore.value.details == [{"motivo": "LIMITE_RAGGIUNTO"}]
++
++
++@pytest.mark.parametrize(
++    "inizio, scadenza",
++    [(date(2026, 12, 24), date(2027, 1, 7)), (date(2028, 2, 20), date(2028, 3, 5))],
++)
++def test_registra_copia_disponibile_scade_dopo_14_giorni(db, finti, inizio, scadenza):
++    assert prestiti.registra(db, 1, 3, inizio).scadenza == scadenza
++
++
++@pytest.mark.parametrize(
++    "stato, titolare, motivo",
++    [
++        (StatoCopia.IN_PRESTITO, None, "IN_PRESTITO"),
++        (StatoCopia.FUORI_SERVIZIO, None, "FUORI_SERVIZIO"),
++        (StatoCopia.RISERVATA, 99, "RISERVATA_AD_ALTRI"),
++    ],
++)
++def test_registra_copia_non_disponibile_riporta_il_motivo(db, oggi, finti, stato, titolare, motivo):
++    finti.stato_copia.return_value = stato
++    db.scalars.return_value.one.return_value = titolare
++
++    with pytest.raises(Conflitto) as errore:
++        prestiti.registra(db, 1, 3, oggi)
++
++    assert errore.value.details == [{"motivo": motivo}]
++
++
++def test_registra_copia_riservata_alla_persona_evade_la_prenotazione(db, oggi, finti):
++    prenotazione = Prenotazione(id=55)
++    db.scalars.return_value.one_or_none.return_value = prenotazione
++    db.scalars.return_value.one.return_value = 55
++    finti.stato_copia.return_value = StatoCopia.RISERVATA
++    prestiti.registra(db, 1, 3, oggi)
++
++    assert finti.riserve.chiudi_prenotazione.call_args.args[1:4] == (
++        prenotazione, StatoPrenotazione.EVASA, oggi,
++    )
++
++
++def test_registra_senza_prenotazione_non_chiude_nulla(db, oggi, finti):
++    prestiti.registra(db, 1, 3, oggi)
++
++    finti.riserve.chiudi_prenotazione.assert_not_called()
++
++
++def attivo(oggi, **campi):
++    valori = {"id": 10, "persona_id": 1, "copia_id": 3, "scadenza": oggi, "rinnovato": False}
++    return Prestito(**(valori | campi))
++
++
++def test_rinnova_nel_giorno_di_scadenza_sposta_di_7_giorni(session, oggi):
++    session.get.return_value = attivo(oggi)
++    session.scalars.return_value = []
++
++    assert prestiti.rinnova(session, 10, oggi)["scadenza"] == oggi + timedelta(days=7)
++
++
++def test_rinnova_prestito_rinnovabile_lo_segna_come_rinnovato(session, oggi):
++    session.get.return_value = prestito = attivo(oggi)
++    session.scalars.return_value = []
++    prestiti.rinnova(session, 10, oggi)
++
++    assert prestito.rinnovato is True
++
++
++def test_rinnova_con_prenotazioni_aperte_solleva_conflitto(session, oggi):
++    session.get.return_value = attivo(oggi)
++    session.scalars.return_value = [3]
++
++    with pytest.raises(Conflitto) as errore:
++        prestiti.rinnova(session, 10, oggi)
++
++    assert errore.value.code == "PRENOTAZIONI_APERTE"
++
++
++@pytest.mark.parametrize(
++    "operazione",
++    [
++        lambda s: prestiti.rinnova(s, 1, date(2026, 1, 1)),
++        lambda s: prestiti.restituisci(s, 1, EsitoPrestito.REGOLARE, date(2026, 1, 1)),
++    ],
++)
++def test_operazione_su_prestito_inesistente_solleva_non_trovato(session, operazione):
++    session.get.return_value = None
++
++    with pytest.raises(NonTrovato):
++        operazione(session)
++
++
++def test_restituisci_prestito_gia_chiuso_solleva_conflitto(session, oggi):
++    session.get.return_value = attivo(oggi, data_restituzione=oggi)
++
++    with pytest.raises(Conflitto):
++        prestiti.restituisci(session, 10, EsitoPrestito.REGOLARE, oggi)
++
++
++@pytest.fixture
++def restituzione(session, oggi, finti):
++    session.get.return_value = attivo(oggi, scadenza=oggi - timedelta(days=3))
++    session.get_one.return_value = copia()
++    return session
++
++
++def test_restituisci_in_ritardo_riporta_i_giorni(restituzione, oggi):
++    esito = prestiti.restituisci(restituzione, 10, EsitoPrestito.REGOLARE, oggi)
++
++    assert esito["giorni_ritardo"] == 3
++
++
++def test_restituisci_prestito_attivo_registra_data_ed_esito(restituzione, oggi):
++    prestiti.restituisci(restituzione, 10, EsitoPrestito.DANNEGGIATA, oggi)
++    prestito = restituzione.get.return_value
++
++    assert (prestito.data_restituzione, prestito.esito) == (oggi, EsitoPrestito.DANNEGGIATA)
++
++
++def test_restituisci_persona_bloccata_riporta_il_termine_del_blocco(restituzione, oggi, finti):
++    finti.blocco_fino_al.return_value = date(2026, 12, 29)
++    esito = prestiti.restituisci(restituzione, 10, EsitoPrestito.REGOLARE, oggi)
++
++    assert esito["bloccata_fino_al"] == date(2026, 12, 29)
++
++
++def test_restituisci_con_coda_descrive_la_riserva(restituzione, oggi, finti):
++    finti.riserve.assegna_copia_libera.return_value = Riserva(prenotazione_id=55, ultimo_giorno=oggi)
++    restituzione.get_one.side_effect = [copia(), Prenotazione(id=55, persona_id=12)]
++
++    assert prestiti.restituisci(restituzione, 10, EsitoPrestito.REGOLARE, oggi)["riserva"] == {
++        "prenotazione_id": 55, "persona_id": 12, "ultimo_giorno": oggi,
++    }
++
++
++@pytest.mark.parametrize("esito", [EsitoPrestito.SMARRITA, EsitoPrestito.DANNEGGIATA])
++def test_restituisci_copia_persa_o_rotta_chiude_il_periodo_di_servizio(restituzione, oggi, esito):
++    periodo = PeriodoServizio()
++    restituzione.scalars.return_value.one.return_value = periodo
++    prestiti.restituisci(restituzione, 10, esito, oggi)
++
++    assert (periodo.data_fine, periodo.motivo_fine) == (oggi, MotivoFine(esito.value))
++
++
++def test_restituisci_copia_smarrita_non_la_riserva(restituzione, oggi, finti):
++    prestiti.restituisci(restituzione, 10, EsitoPrestito.SMARRITA, oggi)
++
++    finti.riserve.assegna_copia_libera.assert_not_called()
++
++
++def collegati():
++    return [(10, Persona(id=1), Attrezzatura(id=7, nome="Tablet"), "INV")]
++
++
++@pytest.mark.parametrize("prenotate, rinnovabile", [([3], False), ([], True)])
++def test_voci_attivi_calcola_la_rinnovabilita(session, oggi, prenotate, rinnovabile):
++    session.execute.return_value = collegati()
++    session.scalars.return_value = prenotate
++
++    assert prestiti.voci_attivi(session, [attivo(oggi)], oggi)[0]["rinnovabile"] is rinnovabile
++
++
++def test_voci_scaduti_riporta_nome_attrezzatura_e_ritardo(session, oggi):
++    session.execute.return_value = collegati()
++    voce = prestiti.voci_scaduti(session, [attivo(oggi, scadenza=oggi - timedelta(days=2))], oggi)[0]
++
++    assert (voce["attrezzatura"], voce["giorni_ritardo"]) == ("Tablet", 2)
++
++
++@pytest.mark.parametrize("q, clausole", [("", 1), ("x", 2)])
++def test_elenco_attivi_con_ricerca_aggiunge_la_condizione(q, clausole):
++    assert len(prestiti.elenco_attivi(q)._where_criteria) == clausole
++
++
++def test_elenco_scaduti_filtra_le_scadenze_precedenti_a_oggi(oggi):
++    assert oggi in prestiti.elenco_scaduti(oggi).compile().params.values()
+diff --git a/tests/unit/test_protezione.py b/tests/unit/test_protezione.py
+new file mode 100644
+index 0000000..83bb7f0
+--- /dev/null
++++ b/tests/unit/test_protezione.py
+@@ -0,0 +1,87 @@
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, MagicMock
++
++import pytest
++
++from app.protezione import Protezione
++from tests.unit.conftest import esegui_coroutine
++
++
++@pytest.fixture
++def sessioni():
++    finte = MagicMock()
++    finte.trova.return_value = SimpleNamespace(csrf_token="tok")
++    return finte
++
++
++def esegui(sessioni, metodo="GET", path="/api/x", headers=(), tipo="http"):
++    """Invia una richiesta al middleware: restituisce (app interna, messaggi inviati)."""
++    interna, send = AsyncMock(), AsyncMock()
++    scope = {
++        "type": tipo, "method": metodo, "path": path,
++        "headers": [(k.encode(), v.encode()) for k, v in headers],
++        "app": SimpleNamespace(state=SimpleNamespace(sessioni=sessioni)),
++    }
++    esegui_coroutine(Protezione(interna, ["/login"])(scope, AsyncMock(), send))
++    return interna, [c.args[0] for c in send.await_args_list]
++
++
++COOKIE = ("cookie", "session=abc")
++
++
++@pytest.mark.parametrize("metodo, path", [("POST", "/api/auth/login"), ("GET", "/login"), ("HEAD", "/login")])
++def test_protezione_rotta_pubblica_inoltra_senza_cercare_sessioni(sessioni, metodo, path):
++    esegui(sessioni, metodo, path)
++
++    sessioni.trova.assert_not_called()
++
++
++@pytest.mark.parametrize("metodo, path", [("GET", "/api/auth/login"), ("POST", "/login"), ("GET", "/login/../x")])
++def test_protezione_metodo_o_percorso_non_pubblico_non_inoltra(sessioni, metodo, path):
++    interna, _ = esegui(sessioni, metodo, path)
++
++    interna.assert_not_awaited()
++
++
++@pytest.mark.parametrize("path, stato", [("/api", 401), ("/api/x", 401), ("/apix", 303), ("/", 303)])
++def test_protezione_senza_cookie_risponde_401_alle_api_e_303_alle_pagine(sessioni, path, stato):
++    _, messaggi = esegui(sessioni, path=path)
++
++    assert messaggi[0]["status"] == stato
++
++
++@pytest.mark.parametrize("headers", [(COOKIE,), (COOKIE, ("x-csrf-token", "errato"))])
++def test_protezione_scrittura_con_csrf_assente_o_errato_risponde_403(sessioni, headers):
++    _, messaggi = esegui(sessioni, "DELETE", headers=headers)
++
++    assert messaggi[0]["status"] == 403
++
++
++def test_protezione_csrf_errato_non_prolunga_la_sessione(sessioni):
++    esegui(sessioni, "POST", headers=(COOKIE,))
++
++    sessioni.registra_attivita.assert_not_called()
++
++
++def test_protezione_richiesta_valida_registra_l_attivita(sessioni):
++    esegui(sessioni, "POST", headers=(COOKIE, ("x-csrf-token", "tok")))
++
++    sessioni.registra_attivita.assert_called_once_with(sessioni.trova.return_value)
++
++
++def test_protezione_get_con_sessione_non_richiede_csrf(sessioni):
++    interna, _ = esegui(sessioni, headers=(COOKIE,))
++
++    interna.assert_awaited_once()
++
++
++def test_protezione_websocket_viene_chiuso(sessioni):
++    _, messaggi = esegui(sessioni, tipo="websocket")
++
++    assert messaggi == [{"type": "websocket.close", "code": 1008}]
++
++
++def test_protezione_lifespan_viene_inoltrato(sessioni):
++    interna, _ = esegui(sessioni, tipo="lifespan")
++
++    interna.assert_awaited_once()
+diff --git a/tests/unit/test_report.py b/tests/unit/test_report.py
+new file mode 100644
+index 0000000..f73041f
+--- /dev/null
++++ b/tests/unit/test_report.py
+@@ -0,0 +1,91 @@
++from datetime import date
++
++import pytest
++
++from app.domain.errors import RegolaViolata
++from app.models import Attrezzatura
++from app.services import report
++
++
++def d(giorno):
++    return date(2026, 12, giorno)
++
++
++def attrezzatura(id_, codice):
++    return Attrezzatura(id=id_, codice=codice, nome=codice)
++
++
++def calcola(session, prestiti, periodi, attrezzature):
++    session.execute.side_effect = [prestiti, periodi]
++    session.scalars.return_value = attrezzature
++    return report.utilizzo(session, d(1), d(24), d(24))["righe"]
++
++
++@pytest.mark.parametrize("dal, al", [(d(10), d(9)), (d(1), d(25))])
++def test_utilizzo_intervallo_non_valido_solleva_regola_violata(session, dal, al):
++    with pytest.raises(RegolaViolata):
++        report.utilizzo(session, dal, al, d(24))
++
++
++def test_utilizzo_intervallo_di_un_solo_giorno_e_ammesso(session):
++    session.execute.side_effect = [[], []]
++    session.scalars.return_value = []
++
++    assert report.utilizzo(session, d(24), d(24), d(24))["righe"] == []
++
++
++def test_utilizzo_prestito_iniziato_il_primo_giorno_conta_come_iniziato(session):
++    righe = calcola(session, [(1, 1, d(1), d(3))], [], [attrezzatura(1, "A")])
++
++    assert righe[0]["prestiti_iniziati"] == 1
++
++
++def test_utilizzo_prestiti_sovrapposti_conta_il_giorno_una_volta(session):
++    righe = calcola(
++        session,
++        [(1, 1, d(1), d(5)), (1, 1, d(5), d(8))],
++        [(1, 1, d(1), None)],
++        [attrezzatura(1, "A")],
++    )
++
++    assert (righe[0]["giorni_copia_prestito"], righe[0]["tasso_utilizzo"]) == (8, 33.3)
++
++
++def test_utilizzo_prestito_iniziato_prima_dell_intervallo_non_conta_come_iniziato(session):
++    righe = calcola(
++        session,
++        [(1, 1, date(2026, 11, 20), d(3)), (1, 1, d(4), None)],
++        [],
++        [attrezzatura(1, "A")],
++    )
++
++    assert righe[0]["prestiti_iniziati"] == 1
++
++
++def test_utilizzo_prestito_fuori_dal_periodo_di_servizio_conta_come_servizio(session):
++    righe = calcola(session, [(1, 1, d(3), d(4))], [(1, 1, d(1), d(2))], [attrezzatura(1, "A")])
++
++    assert righe[0]["giorni_copia_servizio"] == 4
++
++
++def test_utilizzo_piu_copie_somma_i_giorni_per_attrezzatura(session):
++    righe = calcola(session, [], [(1, 1, d(1), None), (1, 2, d(1), None)], [attrezzatura(1, "A")])
++
++    assert righe[0]["giorni_copia_servizio"] == 48
++
++
++def test_utilizzo_attrezzatura_senza_servizio_e_esclusa(session):
++    righe = calcola(session, [], [], [attrezzatura(1, "A")])
++
++    assert righe == []
++
++
++def test_utilizzo_ordina_per_tasso_decrescente_poi_codice(session):
++    righe = calcola(
++        session,
++        [(3, 3, d(1), d(12))],
++        [(1, 1, d(1), None), (2, 2, d(1), None), (3, 3, d(1), None)],
++        [attrezzatura(1, "Z"), attrezzatura(2, "b"), attrezzatura(3, "C")],
++    )
++
++    assert [r["codice"] for r in righe] == ["C", "b", "Z"]
+diff --git a/tests/unit/test_riserve.py b/tests/unit/test_riserve.py
+new file mode 100644
+index 0000000..478b4c7
+--- /dev/null
++++ b/tests/unit/test_riserve.py
+@@ -0,0 +1,233 @@
++from datetime import date, timedelta
++from unittest.mock import MagicMock
++
++import pytest
++
++from app.domain.copie import StatoCopia
++from app.models import Copia, Prenotazione, Riserva, StatoPrenotazione, StatoRiserva
++from app.services import riserve
++from app.services.riserve import EffettoRitiro, EsitoRitiro
++
++OGGI = date(2026, 3, 10)
++
++
++def copia(id_=3):
++    return Copia(id=id_, attrezzatura_id=7, codice_inventario=f"I{id_}")
++
++
++def riserva(copia_id=3):
++    return Riserva(
++        prenotazione_id=55, copia_id=copia_id, data_assegnazione=OGGI,
++        ultimo_giorno=OGGI + timedelta(days=2), stato=StatoRiserva.ATTIVA,
++    )
++
++
++def prenotazione(stato=StatoPrenotazione.RISERVATA):
++    return Prenotazione(id=55, stato=stato)
++
++
++@pytest.fixture
++def stato(monkeypatch):
++    finto = MagicMock(return_value=StatoCopia.DISPONIBILE)
++    monkeypatch.setattr(riserve, "stato_copia", finto)
++    return finto
++
++
++@pytest.mark.parametrize(
++    "stato_copia", [StatoCopia.IN_PRESTITO, StatoCopia.FUORI_SERVIZIO, StatoCopia.RISERVATA]
++)
++def test_assegna_copia_libera_copia_non_disponibile_non_modifica_nulla(session, stato, stato_copia):
++    stato.return_value = stato_copia
++    riserve.assegna_copia_libera(session, copia(), OGGI)
++
++    session.add.assert_not_called()
++
++
++def test_assegna_copia_libera_coda_vuota_restituisce_none(session, stato):
++    session.scalars.return_value.first.return_value = None
++
++    assert riserve.assegna_copia_libera(session, copia(), OGGI) is None
++
++
++def test_assegna_copia_libera_con_coda_vale_fino_a_g_piu_2(session, stato):
++    session.scalars.return_value.first.return_value = prenotazione(StatoPrenotazione.IN_ATTESA)
++
++    assert riserve.assegna_copia_libera(session, copia(), OGGI).ultimo_giorno == date(2026, 3, 12)
++
++
++def test_assegna_copia_libera_con_coda_porta_la_prenotazione_a_riservata(session, stato):
++    prima = prenotazione(StatoPrenotazione.IN_ATTESA)
++    session.scalars.return_value.first.return_value = prima
++    riserve.assegna_copia_libera(session, copia(), OGGI)
++
++    assert prima.stato == StatoPrenotazione.RISERVATA
++
++
++@pytest.mark.parametrize(
++    "esito, prestata, stato_prenotazione",
++    [
++        (StatoPrenotazione.SCADUTA, None, StatoPrenotazione.RISERVATA),
++        (StatoPrenotazione.EVASA, None, StatoPrenotazione.RISERVATA),
++        (StatoPrenotazione.ANNULLATA, copia(), StatoPrenotazione.RISERVATA),
++        (StatoPrenotazione.ANNULLATA, None, StatoPrenotazione.EVASA),
++    ],
++)
++def test_chiudi_prenotazione_argomenti_incoerenti_solleva_value_error(session, esito, prestata, stato_prenotazione):
++    with pytest.raises(ValueError):
++        riserve.chiudi_prenotazione(session, prenotazione(stato_prenotazione), esito, OGGI, prestata)
++
++
++@pytest.mark.parametrize(
++    "esito, prestata, stato_riserva",
++    [
++        (StatoPrenotazione.ANNULLATA, None, StatoRiserva.ANNULLATA),
++        (StatoPrenotazione.EVASA, copia(3), StatoRiserva.EVASA),
++        (StatoPrenotazione.EVASA, copia(4), StatoRiserva.SOSTITUITA),
++    ],
++)
++def test_chiudi_prenotazione_riservata_aggiorna_lo_stato_della_riserva(session, monkeypatch, esito, prestata, stato_riserva):
++    monkeypatch.setattr(riserve, "assegna_copia_libera", MagicMock())
++    attiva = riserva(copia_id=3)
++    session.scalars.return_value.one_or_none.return_value = attiva
++    riserve.chiudi_prenotazione(session, prenotazione(), esito, OGGI, prestata)
++
++    assert attiva.stato == stato_riserva
++
++
++@pytest.mark.parametrize(
++    "esito, prestata, liberazioni",
++    [
++        (StatoPrenotazione.ANNULLATA, None, 1),
++        (StatoPrenotazione.EVASA, copia(3), 0),
++        (StatoPrenotazione.EVASA, copia(4), 1),
++    ],
++)
++def test_chiudi_prenotazione_riassegna_solo_se_la_copia_si_libera(session, monkeypatch, esito, prestata, liberazioni):
++    assegna = MagicMock()
++    monkeypatch.setattr(riserve, "assegna_copia_libera", assegna)
++    session.scalars.return_value.one_or_none.return_value = riserva(copia_id=3)
++    riserve.chiudi_prenotazione(session, prenotazione(), esito, OGGI, prestata)
++
++    assert assegna.call_count == liberazioni
++
++
++def test_chiudi_prenotazione_in_attesa_registra_la_data_di_chiusura(session):
++    in_attesa = prenotazione(StatoPrenotazione.IN_ATTESA)
++    session.scalars.return_value.one_or_none.return_value = None
++    riserve.chiudi_prenotazione(session, in_attesa, StatoPrenotazione.ANNULLATA, OGGI)
++
++    assert in_attesa.data_chiusura == OGGI
++
++
++@pytest.mark.parametrize(
++    "esito, prestata", [(StatoPrenotazione.ANNULLATA, None), (StatoPrenotazione.EVASA, copia())]
++)
++def test_chiudi_prenotazione_in_attesa_assume_lo_stato_dell_esito(session, esito, prestata):
++    in_attesa = prenotazione(StatoPrenotazione.IN_ATTESA)
++    session.scalars.return_value.one_or_none.return_value = None
++    riserve.chiudi_prenotazione(session, in_attesa, esito, OGGI, prestata)
++
++    assert in_attesa.stato == esito
++
++
++def risultati(periodo=None, attiva=None, sostituta=None):
++    """Le tre letture di `ritira_copia_riservata`, nell'ordine."""
++    prima, seconda, terza = MagicMock(), MagicMock(), MagicMock()
++    prima.first.return_value = periodo
++    seconda.one_or_none.return_value = attiva
++    terza.first.return_value = sostituta
++    return [prima, seconda, terza]
++
++
++def test_ritira_copia_riservata_periodo_ancora_aperto_solleva_value_error(session):
++    session.scalars.side_effect = risultati(periodo=1)
++
++    with pytest.raises(ValueError):
++        riserve.ritira_copia_riservata(session, copia())
++
++
++def test_ritira_copia_riservata_copia_non_riservata_restituisce_none(session):
++    session.scalars.side_effect = risultati()
++
++    assert riserve.ritira_copia_riservata(session, copia()) is None
++
++
++def test_ritira_copia_riservata_senza_sostituta_torna_in_attesa(session):
++    session.scalars.side_effect = risultati(attiva=riserva())
++    session.get_one.return_value = prenotazione()
++
++    assert riserve.ritira_copia_riservata(session, copia()) == EffettoRitiro(
++        55, EsitoRitiro.TORNATA_IN_ATTESA
++    )
++
++
++def test_ritira_copia_riservata_senza_sostituta_riporta_la_prenotazione_in_attesa(session):
++    session.scalars.side_effect = risultati(attiva=riserva())
++    session.get_one.return_value = riservata = prenotazione()
++    riserve.ritira_copia_riservata(session, copia())
++
++    assert riservata.stato == StatoPrenotazione.IN_ATTESA
++
++
++@pytest.mark.parametrize("sostituta", [None, copia(4)])
++def test_ritira_copia_riservata_chiude_la_vecchia_riserva_come_sostituita(session, sostituta):
++    vecchia = riserva()
++    session.scalars.side_effect = risultati(attiva=vecchia, sostituta=sostituta)
++    session.get_one.return_value = prenotazione()
++    riserve.ritira_copia_riservata(session, copia())
++
++    assert vecchia.stato == StatoRiserva.SOSTITUITA
++
++
++def test_ritira_copia_riservata_con_sostituta_restituisce_riassegnata(session):
++    session.scalars.side_effect = risultati(attiva=riserva(), sostituta=copia(4))
++    session.get_one.return_value = prenotazione()
++
++    assert riserve.ritira_copia_riservata(session, copia()) == EffettoRitiro(
++        55, EsitoRitiro.RIASSEGNATA, 4
++    )
++
++
++def test_ritira_copia_riservata_con_sostituta_conserva_le_date(session):
++    session.scalars.side_effect = risultati(attiva=riserva(), sostituta=copia(4))
++    session.get_one.return_value = prenotazione()
++    riserve.ritira_copia_riservata(session, copia())
++    nuova = session.add.call_args.args[0]
++
++    assert (nuova.copia_id, nuova.data_assegnazione, nuova.ultimo_giorno) == (
++        4, OGGI, date(2026, 3, 12),
++    )
++
++
++def test_allinea_nessuna_riserva_scaduta_non_modifica_nulla(session):
++    session.execute.return_value.first.return_value = None
++    riserve.allinea(session, OGGI)
++
++    session.flush.assert_not_called()
++
++
++@pytest.fixture
++def allineamento(session, monkeypatch):
++    assegna = MagicMock()
++    monkeypatch.setattr(riserve, "assegna_copia_libera", assegna)
++    scaduta, chiusa = riserva(), prenotazione()
++    session.execute.return_value.first.side_effect = [(scaduta, chiusa), None]
++    session.get_one.return_value = c = copia()
++    riserve.allinea(session, date(2026, 3, 20))
++    return assegna, scaduta, chiusa, c
++
++
++def test_allinea_riserva_oltre_termine_la_segna_scaduta(allineamento):
++    assert allineamento[1].stato == StatoRiserva.SCADUTA
++
++
++def test_allinea_riserva_oltre_termine_chiude_la_prenotazione_il_giorno_dopo(allineamento):
++    assert (allineamento[2].stato, allineamento[2].data_chiusura) == (
++        StatoPrenotazione.SCADUTA, date(2026, 3, 13),
++    )
++
++
++def test_allinea_riserva_oltre_termine_riassegna_con_data_teorica(allineamento, session):
++    assegna, _, _, c = allineamento
++
++    assegna.assert_called_once_with(session, c, date(2026, 3, 13))
+diff --git a/tests/unit/test_schemas_pagination.py b/tests/unit/test_schemas_pagination.py
+new file mode 100644
+index 0000000..c13b1ae
+--- /dev/null
++++ b/tests/unit/test_schemas_pagination.py
+@@ -0,0 +1,88 @@
++from datetime import date
++from typing import Annotated
++
++import pytest
++from pydantic import TypeAdapter, ValidationError
++from sqlalchemy import column, select
++
++from app.pagination import ParametriPagina, impagina
++from app.routers.persone import DatiPersona
++from app.schemas import DataISO, DatiAttrezzatura, DatiCopia, Schema, SenzaStrip
++
++
++def test_schema_campo_marcato_senza_strip_conserva_gli_spazi():
++    class Modello(Schema):
++        segreto: Annotated[str, SenzaStrip]
++
++    assert Modello(segreto="  x  ").segreto == "  x  "
++
++
++def test_schema_campo_non_previsto_solleva_validation_error():
++    with pytest.raises(ValidationError):
++        DatiCopia(codice_inventario="A", altro=1)
++
++
++@pytest.mark.parametrize("descrizione", ["", "   ", None])
++def test_dati_attrezzatura_descrizione_vuota_diventa_none(descrizione):
++    dati = DatiAttrezzatura(codice="C", nome="N", descrizione=descrizione)
++
++    assert dati.descrizione is None
++
++
++@pytest.mark.parametrize(
++    "campo, valore",
++    [("codice", " "), ("codice", "x" * 51), ("nome", ""), ("nome", "x" * 201), ("descrizione", "x" * 2001)],
++)
++def test_dati_attrezzatura_campo_fuori_limiti_solleva_validation_error(campo, valore):
++    with pytest.raises(ValidationError):
++        DatiAttrezzatura(**{"codice": "C", "nome": "N", campo: valore})
++
++
++def test_dati_copia_codice_al_limite_con_spazi_esterni_e_accettato():
++    assert DatiCopia(codice_inventario=f"  {'x' * 50}  ").codice_inventario == "x" * 50
++
++
++@pytest.mark.parametrize("email", ["a", "a@b", "a@@b.it", "a b@c.it", "a@.it", "a@b..it", "a@b.it\x00x"])
++def test_dati_persona_email_malformata_solleva_validation_error(email):
++    with pytest.raises(ValidationError):
++        DatiPersona(nome="A", cognome="B", email=email)
++
++
++def test_data_iso_stringa_iso_restituisce_la_data():
++    assert TypeAdapter(DataISO).validate_python("2026-12-24") == date(2026, 12, 24)
++
++
++@pytest.mark.parametrize("valore", ["1735000000", "2026-12-24T00:00:00", "24/12/2026", "2026-02-30"])
++def test_data_iso_formato_diverso_solleva_validation_error(valore):
++    with pytest.raises(ValidationError):
++        TypeAdapter(DataISO).validate_python(valore)
++
++
++@pytest.mark.parametrize("campi", [{"page": 0}, {"page_size": 0}, {"page_size": 201}])
++def test_parametri_pagina_fuori_limiti_solleva_validation_error(campi):
++    with pytest.raises(ValidationError):
++        ParametriPagina(**campi)
++
++
++def test_impagina_pagina_intermedia_applica_limit_e_offset(session):
++    session.scalar.return_value = 25
++    impagina(session, select(column("a")), ParametriPagina(page=3, page_size=10))
++    query = session.scalars.call_args.args[0]
++
++    assert (query._limit_clause.value, query._offset_clause.value) == (10, 20)
++
++
++def test_impagina_pagina_oltre_la_fine_non_interroga_le_righe(session):
++    session.scalar.return_value = 10
++    impagina(session, select(column("a")), ParametriPagina(page=2, page_size=10))
++
++    session.scalars.assert_not_called()
++
++
++def test_impagina_risultati_presenti_restituisce_la_busta(session):
++    session.scalar.return_value = 1
++    session.scalars.return_value.all.return_value = ["r"]
++
++    assert impagina(session, select(column("a")), ParametriPagina()) == {
++        "items": ["r"], "page": 1, "page_size": 50, "total": 1,
++    }
+diff --git a/tests/unit/test_uow.py b/tests/unit/test_uow.py
+new file mode 100644
+index 0000000..915c3a0
+--- /dev/null
++++ b/tests/unit/test_uow.py
+@@ -0,0 +1,123 @@
++import asyncio
++import sqlite3
++from types import SimpleNamespace
++from unittest.mock import MagicMock
++
++import pytest
++from sqlalchemy.exc import OperationalError
++from starlette.exceptions import HTTPException
++
++from app import uow
++from app.domain.errors import Conflitto
++from app.errors import DatabaseOccupato
++from tests.unit.conftest import esegui_coroutine
++
++
++@pytest.fixture
++def db(monkeypatch):
++    session = MagicMock()
++    session.__enter__.return_value = session
++    monkeypatch.setattr(uow, "Session", MagicMock(return_value=session))
++    return session
++
++
++@pytest.fixture
++def request_finta(oggi):
++    state = SimpleNamespace(
++        engine=object(), allineamento=MagicMock(), clock=MagicMock(),
++    )
++    state.clock.oggi.return_value = oggi
++    return SimpleNamespace(app=SimpleNamespace(state=state))
++
++
++def avvia(request):
++    unita = uow._unita_di_lavoro(request, None)
++    next(unita)
++    return unita
++
++
++def chiudi(unita, errore=None):
++    try:
++        unita.throw(errore) if errore else next(unita)
++    except StopIteration:
++        pass
++
++
++def test_unita_di_lavoro_apertura_allinea_le_riserve_a_oggi(db, request_finta, oggi):
++    avvia(request_finta)
++
++    request_finta.app.state.allineamento.assert_called_once_with(db, oggi)
++
++
++def test_unita_di_lavoro_successo_fa_commit(db, request_finta):
++    chiudi(avvia(request_finta))
++
++    db.commit.assert_called_once()
++
++
++@pytest.mark.parametrize("rifiuto", [Conflitto("X", "m"), HTTPException(404)])
++def test_unita_di_lavoro_rifiuto_annulla_il_savepoint_e_conferma(db, request_finta, rifiuto):
++    unita = avvia(request_finta)
++    with pytest.raises(type(rifiuto)):
++        chiudi(unita, rifiuto)
++
++    assert (db.begin_nested.return_value.rollback.call_count, db.commit.call_count) == (1, 1)
++
++
++@pytest.mark.parametrize("errore", [RuntimeError(), HTTPException(500)])
++def test_unita_di_lavoro_errore_inatteso_non_fa_commit(db, request_finta, errore):
++    unita = avvia(request_finta)
++    with pytest.raises(type(errore)):
++        chiudi(unita, errore)
++
++    db.commit.assert_not_called()
++
++
++def errore_sqlite(codice):
++    orig = sqlite3.OperationalError()
++    if codice is not None:
++        orig.sqlite_errorcode = codice
++    return OperationalError("q", {}, orig)
++
++
++@pytest.mark.parametrize("codice", [sqlite3.SQLITE_BUSY, sqlite3.SQLITE_BUSY | (2 << 8)])
++def test_unita_di_lavoro_database_bloccato_solleva_database_occupato(db, request_finta, codice):
++    db.connection.side_effect = errore_sqlite(codice)
++
++    with pytest.raises(DatabaseOccupato):
++        next(uow._unita_di_lavoro(request_finta, None))
++
++
++@pytest.mark.parametrize("codice", [sqlite3.SQLITE_ERROR, None])
++def test_unita_di_lavoro_altro_errore_operativo_lo_rilancia(db, request_finta, codice):
++    db.connection.side_effect = errore_sqlite(codice)
++
++    with pytest.raises(OperationalError):
++        next(uow._unita_di_lavoro(request_finta, None))
++
++
++def richiesta_con(lock):
++    return SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(turno=lock)))
++
++
++def test_turno_lock_libero_lo_rilascia_a_fine_richiesta():
++    async def scenario():
++        lock = asyncio.Lock()
++        turno = uow._turno(richiesta_con(lock))
++        await anext(turno)
++        await anext(turno, None)
++        return lock.locked()
++
++    assert esegui_coroutine(scenario()) is False
++
++
++def test_turno_lock_occupato_oltre_il_limite_solleva_database_occupato(monkeypatch):
++    monkeypatch.setattr(uow, "LOCK_TIMEOUT_SECONDS", 0.01)
++
++    async def scenario():
++        lock = asyncio.Lock()
++        await lock.acquire()
++        await anext(uow._turno(richiesta_con(lock)))
++
++    with pytest.raises(DatabaseOccupato):
++        esegui_coroutine(scenario())

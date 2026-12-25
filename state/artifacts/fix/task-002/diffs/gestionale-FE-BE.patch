@@ -1,0 +1,13 @@
+diff --git a/app/main.py b/app/main.py
+index b4aa2bb..1872fd6 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -38,7 +38,7 @@ _PAGINE = {
+     "/attrezzature/{attrezzatura_id:int}": "attrezzatura.html",
+     "/importa": "importa.html",
+     "/persone": "persone.html",
+-    "/persone/{persona_id}": "persona.html",
++    "/persone/{persona_id:int}": "persona.html",
+     "/prestiti": "prestiti.html",
+     "/scaduti": "scaduti.html",
+     "/riserve": "riserve.html",

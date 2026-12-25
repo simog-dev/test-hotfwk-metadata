@@ -1,0 +1,10 @@
+activity: agent
+attempt: 1
+branch: null
+completed_at: null
+note: ''
+reviewed_at: null
+reviewer: null
+started_at: '2026-12-25T10:35:43.102307+00:00'
+status: running
+step: coverage
